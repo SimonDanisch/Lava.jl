@@ -203,11 +203,15 @@ widened!(builder, inst::LLVM.FPToUIInst, wide) =
 widened!(builder, inst::LLVM.FPToSIInst, wide) =
     masked!(builder, LLVM.fptosi!(builder, only(LLVM.operands(inst)), widened(LLVM.value_type(inst))), LLVM.value_type(inst))
 
-# The condition and the case values, in place: a switch's cases are constants of its condition's type.
+# The condition and the case values, in place: a switch's cases are constants of its
+# condition's type. They are operands of the instruction only up to LLVM 22, so they
+# are reached as its cases; the condition goes first, since a case has to have its type.
 function widened!(builder, inst::LLVM.SwitchInst, wide)
-    for (i, v) in enumerate(LLVM.operands(inst))
-        isoddint(LLVM.value_type(v)) || continue
-        LLVM.API.LLVMSetOperand(inst, i - 1, widevalue(wide, v))
+    condition = first(LLVM.operands(inst))
+    isoddint(LLVM.value_type(condition)) && LLVM.API.LLVMSetOperand(inst, 0, widevalue(wide, condition))
+    cases = LLVM.case_values(inst)
+    for (i, case) in enumerate(cases)
+        isoddint(LLVM.value_type(case)) && (cases[i] = widevalue(wide, case))
     end
     return inst
 end
