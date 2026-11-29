@@ -158,6 +158,19 @@ function irkey!(s, x::GlobalRef)
     Base.invoke_in_world(s.world, isdefined, x.mod, x.name) || throw(IRKeyUnsupported(GlobalRef))
     irkey!(s, Base.invoke_in_world(s.world, getglobal, x.mod, x.name))
 end
+# From Julia 1.14 on, inferred code names a global through the partition of its
+# binding that holds in the code's world; earlier releases have a `GlobalRef`
+# there. The worlds a partition holds for and its neighbours say when it applies,
+# not what gets compiled: a constant is its value, anything else is the global.
+@static if isdefined(Base, :partition_owner)
+function irkey!(s, x::Core.BindingPartition)
+    irkey_tag!(s, 0x13)
+    irkey_reference!(s, x) && return
+    constant = Base.is_defined_const_binding(Base.binding_kind(x))
+    irkey_atom!(s, constant)
+    irkey!(s, constant ? Base.partition_restriction(x) : Base.partition_owner(x).globalref)
+end
+end
 function irkey!(s, x::Core.MethodInstance)
     irkey_tag!(s, 0x0d)
     irkey_reference!(s, x) && return

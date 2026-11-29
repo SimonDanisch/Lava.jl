@@ -7,6 +7,21 @@ if !@isdefined(SPIRVTestUtils)
 end
 import .SPIRVTestUtils: check, check_not, check_dag, check_sequence, check_count, check_regex, normalize_spirv, compare_golden, compile_and_disasm, spirv_opt_roundtrip, check_vendor_safety, compile_with_llc
 
+# Julia up to 1.13 names the element type on the address of an element behind a
+# `Ptr{T}` (`getelementptr T, ptr, i`), which gives the SPIR-V a struct for the
+# elements of a struct array, its members decorated with their offsets. From 1.14 on
+# the address only says how far apart the elements are (`getelementptr [N x i8]`):
+# no struct for them exists, and a field is loaded with its own type from its byte
+# offset in the element.
+const ELEMENT_TYPES_NAMED = VERSION < v"1.14-"
+
+"Check that `d` reaches the field `offset` bytes into the elements of a struct array."
+function check_field_offset(d::AbstractString, offset::Int)
+    reached = ELEMENT_TYPES_NAMED ? "MemberDecorate.*Offset $offset\\b" :
+              "OpAccessChain %_ptr_PhysicalStorageBuffer_uchar %\\d+ %uint_$offset\\b"
+    check_regex(d, reached)
+end
+
 struct SimpleStruct
     x::Float32
     y::Float32
@@ -59,9 +74,10 @@ end
         d, _ = compile_and_disasm(read_nested,
                                    Tuple{Lava.LavaDeviceArray{NestedStruct,1},
                                          Lava.LavaDeviceArray{Float32,1}})
-        # Should have at least 2 struct types (SimpleStruct and NestedStruct)
-        n_structs = count("OpTypeStruct", d)
-        @test n_structs >= 2
+        # One load for each field read
+        check_count(d, "OpLoad %float", 2)
+        # The elements' struct next to the push constants'
+        ELEMENT_TYPES_NAMED && @test count("OpTypeStruct", d) >= 2
     end
 
     @testset "NTuple field" begin
@@ -91,9 +107,9 @@ end
         d, _ = compile_and_disasm(deep_read,
                                    Tuple{Lava.LavaDeviceArray{DeepNested,1},
                                          Lava.LavaDeviceArray{Float32,1}})
-        # Multiple struct types for the nesting
-        n_structs = count("OpTypeStruct", d)
-        @test n_structs >= 3
+        check_count(d, "OpLoad %float", 2)
+        # A struct for each level of the nesting next to the push constants'
+        ELEMENT_TYPES_NAMED && @test count("OpTypeStruct", d) >= 3
     end
 
     @testset "multi-field struct write" begin
@@ -163,8 +179,8 @@ end
         d, bytes = compile_and_disasm(read_bool_pad,
             Tuple{Lava.LavaDeviceArray{BoolPadSPIRV,1}, Lava.LavaDeviceArray{Float32,1}};
             validate=true)
-        # MemberOffset for y (field 2) must be 8, not 5 (which would be without padding)
-        check_regex(d, "MemberDecorate.*Offset 8")
+        # y (field 2) must be at offset 8, not 5 (which would be without padding)
+        check_field_offset(d, 8)
         # spirv-val must pass (validates Aligned operands)
     end
 
@@ -181,7 +197,7 @@ end
             Tuple{Lava.LavaDeviceArray{TwoBoolSPIRV,1}, Lava.LavaDeviceArray{Float32,1}};
             validate=true)
         # d (field 5) must be at offset 16, not 14
-        check_regex(d, "MemberDecorate.*Offset 16")
+        check_field_offset(d, 16)
     end
 
     @testset "BoolBetweenPtrsSPIRV write after Bool" begin

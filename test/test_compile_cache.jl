@@ -33,6 +33,21 @@ end
 
 const CC_TT = Tuple{Lava.LavaDeviceArray{Float32, 1}}
 
+# The object cache of Julia 1.14 and later is the runtime's, and it stores on a thread
+# of its own: an entry looked up right after it was stored is not found, a few
+# milliseconds later it is. A check that compiles the same code twice and counts the
+# hit lost that race on Windows CI. The cache stores in the order it is given the
+# entries, so once one given to it now is found, so is every one given before.
+# Earlier Julia stores before `put!` returns, and this returns at once.
+function cc_await_stored(seconds = 30)
+    key = Lava.ObjCache.keyhash(0, string("stored-", time_ns()))
+    Lava.ObjCache.put!("Lava/test-stored", key, UInt8[0])
+    stored() = Lava.ObjCache.get("Lava/test-stored", key) !== nothing
+    timedwait(stored, seconds; pollint = 0.001) == :ok ||
+        error("the object cache did not store an entry within $seconds s")
+    return nothing
+end
+
 @noinline cc_shared(x::Float32) = x*x + CC_FACTOR + Float32(Lava.lava_global_invocation_id_x())
 function cc_first!(out)
     i = Int(Lava.lava_global_invocation_id_x()) + 1
@@ -154,6 +169,7 @@ end
         @eval cc_unrelated_2() = 2
         @eval cc_scale(x) = x * $(CC_FACTOR + 3f0)
         Base.invokelatest(cc_lookup)
+        cc_await_stored()
         Lava.reset_compile_stats!()
         @eval cc_scale(x) = x * $(CC_FACTOR + 2f0)
         again = Base.invokelatest(cc_lookup)
@@ -196,6 +212,7 @@ end
         first = lookup(cc_first!)
         initial = Lava.function_compile_stats()
         @test initial.hits + initial.misses == 1
+        cc_await_stored()
         second = lookup(cc_second!)
         @test Lava.function_compile_stats() == (; hits = initial.hits + 1, misses = initial.misses)
         @test second.spirv_bytes != first.spirv_bytes
@@ -206,6 +223,7 @@ end
         edited = Lava.function_compile_stats()
         @test edited.hits + edited.misses == 1
         @test changed.spirv_bytes != first.spirv_bytes
+        cc_await_stored()
         Base.invokelatest(lookup, cc_second!)
         @test Lava.function_compile_stats() == (; hits = edited.hits + 1, misses = edited.misses)
     end
@@ -266,6 +284,7 @@ end
                 initial === nothing && (initial = Lava.function_compile_stats())
                 @test !occursin("lava_link_source_", Lava.disassemble_spirv(bytes))
                 LLVM.dispose(mod)
+                cc_await_stored()
             end
             @test Lava.function_compile_stats() == (; hits = initial.hits + 1, misses = initial.misses)
         end
@@ -367,6 +386,7 @@ end
                 @test !isempty(compiled.spirv_bytes)
             end
             initial === nothing && (initial = Lava.llvm_compile_stats())
+            cc_await_stored()
         end
         @test ir[1] == ir[2]
         @test initial.hits + initial.misses == 1
@@ -378,6 +398,7 @@ end
         end
         configured = Lava.llvm_compile_stats()
         @test configured.hits + configured.misses == 3
+        cc_await_stored()
         GPUCompiler.JuliaContext() do _
             mod, _ = Lava.lava_llvm(changed)
             LLVM.verify(mod)
@@ -452,6 +473,7 @@ end
                 @test only(relocs.records).target.value === value
                 initial === nothing && (initial = Lava.llvm_compile_stats())
                 LLVM.dispose(mod)
+                cc_await_stored()
             end
             @test Lava.llvm_compile_stats() == (; hits = initial.hits + 1, misses = initial.misses)
         end
@@ -482,6 +504,7 @@ end
                 @test only(relocs.records).target.value === value
                 initial === nothing && (initial = Lava.llvm_compile_stats())
                 LLVM.dispose(mod)
+                cc_await_stored()
             end
             @test initial == (; hits = 0, misses = 1)
             @test Lava.llvm_compile_stats() == (; hits = 1, misses = 1)

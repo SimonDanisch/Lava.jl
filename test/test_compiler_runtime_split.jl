@@ -56,6 +56,7 @@ const LAVA_SOURCES = [
     "compiler/spirv/emit.jl", "compiler/spirv/foldedoffset.jl",
     "compiler/spirv/rayquery.jl",
     "compiler/spirv/coopmat.jl", "compiler/spirv/graphics.jl",
+    "compiler/passes/type_stride_geps.jl",
     "compiler/passes/lift_geps.jl", "compiler/passes/retype_allocas.jl",
     "compiler/passes/cfg_utils.jl", "compiler/passes/structurize_cfg.jl",
     "compiler/passes/prepare_vulkan.jl", "compiler/passes/lower_intrinsics.jl",

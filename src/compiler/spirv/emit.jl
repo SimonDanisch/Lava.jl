@@ -1692,6 +1692,10 @@ function emit_load!(state::SPIRVEmitterState, inst::LLVM.LoadInst)
                 ld_spirv_ty = map_type!(state.type_ctx, actual_load)
                 ld_ptr_ty = map_pointer_type!(state.type_ctx, ld_spirv_ty, SC.PhysicalStorageBuffer)
                 ptr_id = emit_psb_ptr_reinterpret!(state, ld_ptr_ty, ptr_id)
+            elseif actual_load isa LLVM.PointerType && stride_alignment(ptr) !== nothing
+                # An address read from a stride address, which points at bytes.
+                ld_ptr_ty = map_pointer_type!(state.type_ctx, spirv_load_ty, SC.PhysicalStorageBuffer)
+                ptr_id = emit_psb_ptr_reinterpret!(state, ld_ptr_ty, ptr_id)
             end
 
             if psb_ptr_as_i64
@@ -2970,6 +2974,61 @@ function psb_access_alignment(ty::LLVM.LLVMType, llvm_align::UInt32)
     return a
 end
 
+"The alignment `bytes` further on leave of an aligned address: the largest power of two in them, up to 16."
+step_alignment(bytes::Integer) = bytes == 0 ? UInt32(16) : UInt32(1) << min(trailing_zeros(bytes), 4)
+
+"""
+    stride_alignment(ptr) -> UInt32 or nothing
+
+The alignment of the address `ptr` if it is a stride address, `nothing` for any other
+pointer.
+
+A stride address steps over an array of bytes, `gep [N x i8], ptr %base, i64 %i`, to a
+constant byte of the element at most, `gep [N x i8], ptr %base, i64 %i, i64 12`. From
+Julia 1.14 on this is how the elements behind a `Ptr{T}` are addressed, where the GEP
+named `T` before, and LLVM 23's InstCombine rewrites an address that names its element
+to it. The bytes say how far apart the elements are, not what they hold, so they must
+not be read as "aligned to 1": elements `N` bytes apart are aligned to the largest
+power of two in `N`, and a byte of one to the largest in its offset too, as far as
+the pointer they are counted from is (`stride_base_alignment`).
+"""
+function stride_alignment(ptr::LLVM.GetElementPtrInst)
+    source = LLVM.LLVMType(API.LLVMGetGEPSourceElementType(ptr))
+    source isa LLVM.ArrayType && isbyte(source.element_type) && source.length > 0 || return nothing
+    ops = ptr.operands
+    length(ops) == 2 || (length(ops) == 3 && ops[3] isa LLVM.ConstantInt) || return nothing
+    alignment = min(stride_base_alignment(ops[1]), step_alignment(source.length))
+    length(ops) == 2 && return alignment
+    return min(alignment, step_alignment(convert(Int64, ops[3])))
+end
+stride_alignment(::LLVM.Value) = nothing
+
+"""
+    stride_base_alignment(base) -> UInt32
+
+The alignment of the pointer a stride address is counted from. One the function
+computes has what its GEP leaves it: a stride address its own, a constant number of
+bytes on from a pointer what they leave of that pointer's, any other GEP that of the
+type it reaches. So has an address made of an integer, of the constant added to it.
+A pointer the function is handed (loaded, an argument) is taken to be aligned for
+the elements behind it, as it is for a GEP that names their type.
+"""
+function stride_base_alignment(base::LLVM.GetElementPtrInst)
+    alignment = stride_alignment(base)
+    alignment === nothing || return alignment
+    source = LLVM.LLVMType(API.LLVMGetGEPSourceElementType(base))
+    ops = base.operands
+    if isbyte(source) && length(ops) == 2
+        ops[2] isa LLVM.ConstantInt || return UInt32(1)
+        return min(stride_base_alignment(ops[1]), step_alignment(convert(Int64, ops[2])))
+    end
+    reached = compute_gep_result_type_from_ops(source, ops)
+    return reached === nothing ? UInt32(1) : get_alignment_for_type(reached)
+end
+stride_base_alignment(base::LLVM.IntToPtrInst) =
+    step_alignment(extract_constant_offset_from_adds(base.operands[1]))
+stride_base_alignment(::LLVM.Value) = UInt32(16)
+
 """
 Check if a PSB pointer is potentially misaligned for a given access type.
 Returns true when the pointer's declared pointee type has smaller alignment than
@@ -2995,6 +3054,10 @@ function psb_needs_decomposition(state::SPIRVEmitterState, ptr::LLVM.Value, acce
     # back to an unaligned spot in the parent struct, e.g. `ptr +i64 -186` in
     # `gpu_workqueue_map_kernel`).
     access_align <= 1 && return false
+
+    # A stride address: the checks below would take its bytes for an alignment of 1.
+    stride_align = stride_alignment(ptr)
+    stride_align === nothing || return stride_align < access_align
 
     # Check 0: LLVM's own alignment on the load/store instruction.
     # LLVM SROA produces `load i64, ptr %gep, align 1` when the byte GEP offset may not

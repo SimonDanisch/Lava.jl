@@ -1040,6 +1040,19 @@ function run_llvm_passes!(mod::LLVM.Module, entry_fn::LLVM.Function;
 
     checkpoint = PhaseTimer("    [pass] ")
 
+    # ── Element addresses keep their types ──
+    # Every pass below and the emitter read what an address points to off its GEP.
+    # Julia 1.14 writes the address of an element as a stride over bytes, and so does
+    # LLVM's InstCombine from LLVM 23 on, to any typed one it meets: the types come
+    # back here first, and after every InstCombine (see `type_stride_geps!`).
+    type_stride_geps!(mod)
+    verify_ir!("type_stride_geps")
+    function instcombine!()
+        LLVM.run!(LLVM.InstCombinePass(), mod)
+        type_stride_geps!(mod)
+        return
+    end
+
     # Remove constructs that SPIR-V can't handle
     # Replace freeze before optimization: GPU kernel arguments are never undef,
     # so freeze is unnecessary. Removing it early lets LLVM produce simpler IR.
@@ -1105,9 +1118,9 @@ function run_llvm_passes!(mod::LLVM.Module, entry_fn::LLVM.Function;
     # survive into lava_ir_2_postsroa.ll). Adding rounds was measured a net loss —
     # the model went 20.6 -> 18.6 steps/s, because extra InstCombine pessimises
     # more than extra SROA recovers.
-    LLVM.run!(LLVM.InstCombinePass(), mod)
+    instcombine!()
     LLVM.run!(LLVM.SROAPass(), mod)
-    LLVM.run!(LLVM.InstCombinePass(), mod)
+    instcombine!()
     checkpoint("InstCombine+SROA+InstCombine")
 
     # The kernel is one function with its accesses promoted out of allocas: follow each
@@ -1130,6 +1143,7 @@ function run_llvm_passes!(mod::LLVM.Module, entry_fn::LLVM.Function;
     # structurization, which needs to see the final CFG.
     unroll_loops!(mod)
     unroll_hinted_loops!(mod)
+    type_stride_geps!(mod)          # the unroller ends with an InstCombine
     verify_ir!("loop_unroll")
 
     if get(ENV, "LAVA_DEBUG_PASSES", "") == "1"
@@ -1184,9 +1198,9 @@ function run_llvm_passes!(mod::LLVM.Module, entry_fn::LLVM.Function;
     # Julia accesses struct fields via `getelementptr i8, ptr %p, i64 <offset>`.
     # SPIR-V needs typed GEPs into the struct. Run 3x as later passes may create more.
     lift_byte_geps_on_allocas!(mod)
-    LLVM.run!(LLVM.InstCombinePass(), mod)
+    instcombine!()
     lift_byte_geps_on_allocas!(mod)
-    LLVM.run!(LLVM.InstCombinePass(), mod)
+    instcombine!()
     lift_byte_geps_on_allocas!(mod)
     verify_ir!("lift_byte_geps")
     checkpoint("fix_gep+flatten+lift_byte_geps x3")
@@ -1224,6 +1238,7 @@ function run_llvm_passes!(mod::LLVM.Module, entry_fn::LLVM.Function;
         write(lava_debug_path("lava_ir_3_pre_structurize.ll"), string(mod))
     end
     run_structurize_cfg_pipeline!(mod)
+    type_stride_geps!(mod)          # structurization runs InstCombine, too
     if get(ENV, "LAVA_DEBUG_PASSES", "") == "1"
         write(lava_debug_path("lava_ir_4_post_structurize.ll"), string(mod))
     end
@@ -1386,6 +1401,8 @@ function run_llvm_passes!(mod::LLVM.Module, entry_fn::LLVM.Function;
     decompose_typepun_gep_loads!(mod, dl)
     index_private_array_choices!(mod, dl)
     materialize_private_numeric_arguments!(mod)
+    # what the passes since the last InstCombine put together from strides
+    type_stride_geps!(mod)
     verify_ir!("final")
     checkpoint("final lift+decompose block")
 
