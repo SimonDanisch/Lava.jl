@@ -1758,6 +1758,27 @@ function map_constant_int!(ctx::SPIRVTypeContext, val::LLVM.ConstantInt, ty::LLV
     return emit_constant_int!(ctx.mod, map_type!(ctx, ty), w, convert(Int64, val) % UInt64)
 end
 
+# From LLVM 23 on, a vector whose lanes all hold the same number is that number
+# with the type of the vector: `<2 x half> splat (half 1152.0)` is a `ConstantFP`,
+# and `<4 x i32> splat (i32 1)` a `ConstantInt`. SPIR-V wants the composite.
+function map_constant_int!(ctx::SPIRVTypeContext, val::LLVM.ConstantInt, ty::LLVM.VectorType)
+    lane = LLVM.ConstantInt(ty.element_type, convert(Int64, val))
+    return map_constant_splat!(ctx, lane, ty)
+end
+
+function map_constant_fp!(ctx::SPIRVTypeContext, val::LLVM.ConstantFP, ty::LLVM.VectorType)
+    lane = LLVM.ConstantFP(ty.element_type, convert(Float64, val))
+    return map_constant_splat!(ctx, lane, ty)
+end
+
+function map_constant_splat!(ctx::SPIRVTypeContext, lane::LLVM.Constant, ty::LLVM.VectorType)
+    type_id = map_type!(ctx, ty)
+    lane_id = map_constant!(ctx, lane)
+    id = fresh_id!(ctx.mod)
+    encode_instruction!(ctx.mod.types_constants, Op.OpConstantComposite, type_id, id, fill(lane_id, ty.length)...)
+    return id
+end
+
 function map_constant_fp!(ctx::SPIRVTypeContext, val::LLVM.ConstantFP, ty::LLVM.FloatType)
     fval = convert(Float32, val)
     return emit_constant_f32!(ctx.mod, fval)

@@ -67,8 +67,10 @@ end
     job = Lava.lava_kernel_job(parcompile_kernel!, parcompile_types(12); workgroup_size = (64, 1, 1))
     interp = GPUCompiler.get_interpreter(job)
     world = GPUCompiler.get_inference_world(interp)
-    inferred() = Core.Compiler.haskey(Core.Compiler.WorldView(Core.Compiler.code_cache(interp), world, world),
-                                      job.source)
+    # From Julia 1.14 on, the code cache of an interpreter is a view at its world already.
+    cache = Core.Compiler.code_cache(interp)
+    view = isdefined(Core.Compiler, :WorldView) ? Core.Compiler.WorldView(cache, world, world) : cache
+    inferred() = Core.Compiler.haskey(view, job.source)
     compile = lock(Lava.INFERENCE_LOCK) do
         t = Threads.@spawn Lava.compile_or_lookup(job)
         sleep(3)

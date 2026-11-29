@@ -79,6 +79,7 @@ include("compiler/spirv/foldedoffset.jl")   # keeps negative constant offsets of
 include("compiler/phase_timer.jl")
 
 # LLVM passes run ahead of the emitter.
+include("compiler/passes/type_stride_geps.jl")
 include("compiler/passes/lift_geps.jl")
 include("compiler/passes/retype_allocas.jl")
 include("compiler/passes/cfg_utils.jl")
