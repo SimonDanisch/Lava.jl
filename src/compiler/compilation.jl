@@ -3263,13 +3263,14 @@ function lower_memset!(inst::LLVM.CallInst)
         return
     end
 
+    # A byte-aligned device address cannot be used for a wide SPIR-V store.
+    word_count = dst.value_type.addrspace == 1 && memset_dst_alignment(inst) < 4 ? 0 : nbytes ÷ 4
     LLVM.@dispose builder=LLVM.IRBuilder() begin
         LLVM.position!(builder, insertion_point(inst))
         val32 = fill_word!(builder, fill_val)
 
         # Store i32 chunks via byte-offset GEPs
-        n_words = nbytes ÷ 4
-        for i in 0:(n_words-1)
+        for i in 0:(word_count-1)
             off = i * 4
             ptr = if off == 0
                 dst
@@ -3281,7 +3282,7 @@ function lower_memset!(inst::LLVM.CallInst)
         end
 
         # Handle tail bytes
-        for i in (n_words*4):(nbytes-1)
+        for i in (word_count*4):(nbytes-1)
             ptr = LLVM.gep!(builder, T_i8, dst, [LLVM.ConstantInt(T_i64, i)])
             st = LLVM.store!(builder, fill_val, ptr)
             st.alignment = 1
@@ -3324,7 +3325,7 @@ function lower_dynamic_memsets!(mod::LLVM.Module)
     LLVM.@dispose builder = LLVM.IRBuilder() begin
         for inst in found
             dst, fill, len = LLVM.operands(inst)[1:3]
-            T = memset_store_type(dst, fill, len, dl)
+            T = memset_store_type(inst, dl)
             size = Int(LLVM.API.LLVMABISizeOfType(dl, T))
             align = gcd(size, memset_dst_alignment(inst))
             as = Int(dst.value_type.addrspace)
@@ -3350,9 +3351,12 @@ end
 The type a runtime-length memset of `dst` stores: the one scalar type the
 private array or global it points into is made of, when its size divides every
 possible length; otherwise the widest integer (at most 8 bytes) that does.
+PhysicalStorageBuffer writes also need a destination aligned for the store type.
 """
-function memset_store_type(dst::LLVM.Value, fill::LLVM.Value, len::LLVM.Value, dl::LLVM.DataLayout)
+function memset_store_type(inst::LLVM.CallInst, dl::LLVM.DataLayout)
+    dst, fill, len = LLVM.operands(inst)[1:3]
     m = known_multiple(len)
+    max_size = dst.value_type.addrspace == 1 ? memset_dst_alignment(inst) : typemax(Int)
     root = dst
     while root isa LLVM.GetElementPtrInst || root isa LLVM.BitCastInst || root isa LLVM.AddrSpaceCastInst
         root = LLVM.operands(root)[1]
@@ -3370,10 +3374,10 @@ function memset_store_type(dst::LLVM.Value, fill::LLVM.Value, len::LLVM.Value, d
     end
     if leaf !== nothing
         s = Int(LLVM.API.LLVMABISizeOfType(dl, leaf))
-        ispow2(s) && m % s == 0 && return leaf
+        ispow2(s) && s <= max_size && m % s == 0 && return leaf
     end
     for s in (8, 4, 2, 1)
-        m % s == 0 && return LLVM.IntType(8s)
+        s <= max_size && m % s == 0 && return LLVM.IntType(8s)
     end
 end
 

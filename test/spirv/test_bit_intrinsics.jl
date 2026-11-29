@@ -25,6 +25,36 @@ function bitreverse_kernel(A, B)
     return nothing
 end
 
+function bit_counts!(leading, trailing, population, input)
+    i = Lava.lava_global_invocation_id_x()
+    @inbounds begin
+        x = input[i]
+        leading[i] = leading_zeros(x)
+        trailing[i] = trailing_zeros(x)
+        population[i] = count_ones(x)
+    end
+    return nothing
+end
+
+@generated function funnel_shift(::Val{direction}, a::UInt32, b::UInt32,
+                                 shift::UInt32) where {direction}
+    intrinsic = "llvm.$direction.i32"
+    ir = """
+        declare i32 @$intrinsic(i32, i32, i32)
+        define i32 @entry(i32 %a, i32 %b, i32 %shift) {
+            %r = call i32 @$intrinsic(i32 %a, i32 %b, i32 %shift)
+            ret i32 %r
+        }
+        """
+    return :(Base.llvmcall(($ir, "entry"), UInt32, Tuple{UInt32,UInt32,UInt32}, a, b, shift))
+end
+
+function funnel_shift_kernel!(out, a, b, shift, direction)
+    i = Lava.lava_global_invocation_id_x()
+    @inbounds out[i] = funnel_shift(direction, a[i], b[i], shift[i])
+    return nothing
+end
+
 @testset "Bit intrinsics" begin
     for T in (UInt16, UInt32, UInt64)
         tt = Tuple{Lava.LavaDeviceArray{T, 1}, Lava.LavaDeviceArray{T, 1}}
@@ -38,5 +68,28 @@ end
             d, _ = compile_and_disasm(bitreverse_kernel, tt)   # validated by spirv-val
             check(d, "OpBitReverse")
         end
+    end
+end
+
+@testset "Bit counts respect the operand width" begin
+    counts = Lava.LavaDeviceArray{Int32,1}
+    for T in (UInt8, UInt16, UInt32, UInt64)
+        input = Lava.LavaDeviceArray{T,1}
+        d, _ = compile_and_disasm(bit_counts!, Tuple{counts,counts,counts,input})
+        halves = T === UInt64 ? 2 : 1
+        @test count(r"OpExtInst %uint %\w+ FindUMsb ", d) == halves
+        @test count(r"OpExtInst %uint %\w+ FindILsb ", d) == halves
+        @test count("OpBitCount %uint ", d) == halves
+    end
+end
+
+@testset "Funnel shifts bound both shift counts and handle zero" begin
+    a = Lava.LavaDeviceArray{UInt32,1}
+    for direction in (Val(:fshl), Val(:fshr))
+        d, _ = compile_and_disasm(funnel_shift_kernel!, Tuple{a,a,a,a,typeof(direction)})
+        @test count("OpUMod %uint ", d) == 2
+        @test occursin("OpShiftLeftLogical %uint ", d)
+        @test occursin("OpShiftRightLogical %uint ", d)
+        @test occursin("OpSelect %uint ", d)
     end
 end
