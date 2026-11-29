@@ -99,6 +99,7 @@ import .SPIRVTestUtils: check, check_not, check_dag, check_sequence, check_count
         include(joinpath(@__DIR__, "test_retype_float_lanes.jl"))
         include(joinpath(@__DIR__, "test_retype_word_lanes.jl"))
         include(joinpath(@__DIR__, "test_dynamic_memset.jl"))
+        include(joinpath(@__DIR__, "test_fpclasses.jl"))
     end
 
     # ── Tier 2: validation and structure ─────────────────────────────────────

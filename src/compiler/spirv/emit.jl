@@ -7838,6 +7838,25 @@ function emit_lava_subgroup!(state::SPIRVEmitterState, inst::LLVM.CallInst, name
     state.value_map[inst] = result_id
 end
 
+# FindILsb and FindUMsb accept only 32-bit integers in Vulkan. Widen small
+# inputs and preserve the all-ones sentinel for zero when narrowing the result.
+function emit_bit_scan32!(state, glsl_id, op, val_id, result_ty, width)
+    u32_ty = map_type!(state.type_ctx, LLVM.Int32Type())
+    if width < 32
+        widened = fresh_id!(state.mod)
+        encode_instruction!(state.mod.functions, Op.OpUConvert, u32_ty, widened, val_id)
+        val_id = widened
+    end
+    id = fresh_id!(state.mod)
+    encode_instruction!(state.mod.functions, Op.OpExtInst, u32_ty, id, glsl_id, op, val_id)
+    if width < 32
+        narrowed = fresh_id!(state.mod)
+        encode_instruction!(state.mod.functions, Op.OpUConvert, result_ty, narrowed, id)
+        id = narrowed
+    end
+    return id
+end
+
 function emit_llvm_intrinsic!(state::SPIRVEmitterState, inst::LLVM.CallInst, name::String)
     # Strip type suffix: "llvm.sqrt.f32" → "llvm.sqrt"
     base_name = strip_intrinsic_suffix(name)
@@ -7927,8 +7946,7 @@ function emit_llvm_intrinsic!(state::SPIRVEmitterState, inst::LLVM.CallInst, nam
         bw = result_llvm_ty.width
 
         if bw <= 32
-            lsb_id = fresh_id!(state.mod)
-            encode_instruction!(state.mod.functions, Op.OpExtInst, result_ty, lsb_id, glsl_id, UInt32(73), val_id)
+            lsb_id = emit_bit_scan32!(state, glsl_id, UInt32(73), val_id, result_ty, bw)
             cbw_id = map_constant!(state.type_ctx, LLVM.ConstantInt(result_llvm_ty, bw))
             c0_id = map_constant!(state.type_ctx, LLVM.ConstantInt(result_llvm_ty, 0))
             bool_ty = map_type!(state.type_ctx, LLVM.IntType(1))
@@ -7990,8 +8008,7 @@ function emit_llvm_intrinsic!(state::SPIRVEmitterState, inst::LLVM.CallInst, nam
         bw = result_llvm_ty.width
 
         if bw <= 32
-            msb_id = fresh_id!(state.mod)
-            encode_instruction!(state.mod.functions, Op.OpExtInst, result_ty, msb_id, glsl_id, UInt32(75), val_id)
+            msb_id = emit_bit_scan32!(state, glsl_id, UInt32(75), val_id, result_ty, bw)
             # ctlz = (bitwidth - 1) - msb
             bw_minus_1 = map_constant!(state.type_ctx, LLVM.ConstantInt(result_llvm_ty, bw - 1))
             result_id = fresh_id!(state.mod)
