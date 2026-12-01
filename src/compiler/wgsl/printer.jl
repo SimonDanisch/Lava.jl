@@ -933,13 +933,15 @@ function backedge!(p::WGSLPrinter, blk::SpvBlock, stack::Vector{Construct})
     loops = operand(t, 2) == header
     exit = operand(t, loops ? 3 : 2)
     exit == merge || refuse("back edge of %$(header) exits to %$(exit), not the loop merge")
-    again = loops ? cond : "!($cond)"
+    # A back edge can overwrite the phi that supplied its own condition.
+    again = "loop_again$(blk.label)"
+    line!(p, "let $again = $(loops ? cond : "!($cond)");")
     line!(p, "if ($again) {")
     indented(() -> phis!(p, blk.label, header), p)
     line!(p, "} else {")
     indented(() -> phis!(p, blk.label, merge), p)
     line!(p, "}")
-    line!(p, "break if !($again);")
+    line!(p, "break if !$again;")
 end
 
 """A one-block loop: its body is printed, its terminator is the back edge."""
