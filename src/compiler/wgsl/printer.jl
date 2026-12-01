@@ -1270,9 +1270,13 @@ function heapfunctions(p::WGSLPrinter)
             print(out, "fn lava_heap_store(h: u32, w: u32, v: u32) {\n",
                   heapswitch(p, k -> atomic ? "atomicStore(&lava_heap$k[w], v);" : "lava_heap$k[w] = v;"), "}\n")
         elseif op == "cas"
+            # Keep the return outside the switch. WGSL validators must see a
+            # value after the switch even when every arm retries in a loop.
             print(out, "fn lava_heap_cas(h: u32, w: u32, cmp: u32, v: u32) -> u32 {\n",
+                  "    var old: u32;\n",
                   heapswitch(p, k -> "loop { let r = atomicCompareExchangeWeak(&lava_heap$k[w], cmp, v); " *
-                                     "if (r.exchanged || r.old_value != cmp) { return r.old_value; } }"), "}\n")
+                                     "old = r.old_value; if (r.exchanged || old != cmp) { break; } }"),
+                  "    return old;\n}\n")
         else
             print(out, "fn lava_heap_$(op)(h: u32, w: u32, v: u32) -> u32 {\n",
                   heapswitch(p, k -> "return $(op)(&lava_heap$k[w], v);"), "}\n")
