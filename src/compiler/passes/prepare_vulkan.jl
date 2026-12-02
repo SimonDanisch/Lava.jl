@@ -3262,20 +3262,54 @@ bare `OpUConvert %uint` — an integer where the store wants a `half`. That is
 how a packed `@private Float16` array became `OpStore Pointer's type does not
 match Object's type` rather than a compile error.
 """
-function pack_as_int!(builder, value, name)
-    ty = value.value_type
-    ty isa LLVM.IntegerType && return value
+pack_as_int!(builder, value, name) = pack_as_int!(builder, value, value.value_type, name)
+pack_as_int!(builder, value, ::LLVM.IntegerType, name) = value
+pack_as_int!(builder, value, ty::LLVM.PointerType, name) =
+    LLVM.ptrtoint!(builder, value, LLVM.IntType(llvm_type_size(ty) * 8), name)
+pack_as_int!(builder, value, ty::LLVM.LLVMType, name) =
+    LLVM.bitcast!(builder, value, LLVM.IntType(llvm_type_size(ty) * 8), name)
+
+# An aggregate cannot be bitcast either: `bitcast [1 x i8] %x to i8` verifies nowhere and
+# reached the emitter as an `OpBitcast` of an array, which spirv-val refuses. That is what
+# storing a closure's captured `Bool` into its private copy (`private_arguments`) built, in
+# any function not inlined. Its members, each packed, go to their offsets instead (offsets
+# as `llvm_type_size` counts them, as everything packed here is).
+function pack_as_int!(builder, value, ty::Union{LLVM.ArrayType, LLVM.StructType}, name)
     int_ty = LLVM.IntType(llvm_type_size(ty) * 8)
-    ty isa LLVM.PointerType && return LLVM.ptrtoint!(builder, value, int_ty, name)
-    LLVM.bitcast!(builder, value, int_ty, name)
+    packed = LLVM.ConstantInt(int_ty, 0)
+    offset = 0
+    for (i, member_ty) in enumerate(aggregate_members(ty))
+        bits = pack_as_int!(builder, LLVM.extract_value!(builder, value, i - 1, name), name)
+        wide = bits.value_type == int_ty ? bits : LLVM.zext!(builder, bits, int_ty, name)
+        shifted = offset == 0 ? wide : LLVM.shl!(builder, wide, LLVM.ConstantInt(int_ty, 8offset), name)
+        packed = LLVM.or!(builder, packed, shifted, name)
+        offset += llvm_type_size(member_ty)
+    end
+    return packed
 end
 
 """Inverse of [`pack_as_int!`](@ref): an integer of the right width back to `ty`."""
-function unpack_from_int!(builder, value, ty, name)
-    ty isa LLVM.IntegerType && return value
-    ty isa LLVM.PointerType && return LLVM.inttoptr!(builder, value, ty, name)
-    LLVM.bitcast!(builder, value, ty, name)
+unpack_from_int!(builder, value, ty::LLVM.IntegerType, name) =
+    value.value_type == ty ? value : LLVM.trunc!(builder, value, ty, name)
+unpack_from_int!(builder, value, ty::LLVM.PointerType, name) = LLVM.inttoptr!(builder, value, ty, name)
+unpack_from_int!(builder, value, ty::LLVM.LLVMType, name) = LLVM.bitcast!(builder, value, ty, name)
+function unpack_from_int!(builder, value, ty::Union{LLVM.ArrayType, LLVM.StructType}, name)
+    aggregate = LLVM.UndefValue(ty)
+    offset = 0
+    for (i, member_ty) in enumerate(aggregate_members(ty))
+        size = llvm_type_size(member_ty)
+        part = offset == 0 ? value : LLVM.lshr!(builder, value, LLVM.ConstantInt(value.value_type, 8offset), name)
+        bits = LLVM.IntType(8size)
+        narrowed = part.value_type == bits ? part : LLVM.trunc!(builder, part, bits, name)
+        member = unpack_from_int!(builder, narrowed, member_ty, name)
+        aggregate = LLVM.insert_value!(builder, aggregate, member, i - 1, name)
+        offset += size
+    end
+    return aggregate
 end
+
+aggregate_members(ty::LLVM.ArrayType) = fill(ty.element_type, ty.length)
+aggregate_members(ty::LLVM.StructType) = collect(ty.elements)
 
 """
     lower_subword_access_on_integer_allocas!(mod::LLVM.Module)
