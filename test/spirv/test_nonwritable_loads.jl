@@ -92,14 +92,20 @@ function nw_const_composite!(out, src)
     return nothing
 end
 
-"The struct ids carrying a `NonWritable` member decoration in disassembly `d`."
-nonwritable_structs(d) = [m[1] for m in eachmatch(r"OpMemberDecorate (%\S+) 0 NonWritable", d)]
+"""
+The struct ids carrying a `NonWritable` member decoration in disassembly `d` whose member is
+of type `member` (`"%uint"`). Kernel arguments are read through such members too
+(`mark_readonly_loads!`), so a test of how data is read names the data's type.
+"""
+nonwritable_structs(d, member) =
+    [m[1] for m in eachmatch(r"OpMemberDecorate (%\S+) 0 NonWritable", d)
+     if occursin(Regex(m[1] * raw" = OpTypeStruct " * member * raw"(\s|$)"), d)]
 
 @testset "NonWritable loads" begin
     @testset "an invariant load goes through a NonWritable member" begin
         d, _ = compile_and_disasm(nw_invariant_kernel,
                                   Tuple{Lava.LavaDeviceArray{UInt32,1}, Lava.LavaDeviceArray{UInt32,1}})
-        structs = nonwritable_structs(d)
+        structs = nonwritable_structs(d, "%uint")
         @test length(structs) == 1
         s = only(structs)
         check(d, "OpMemberDecorate $s 0 Offset 0")
@@ -113,27 +119,27 @@ nonwritable_structs(d) = [m[1] for m in eachmatch(r"OpMemberDecorate (%\S+) 0 No
     @testset "a plain load is not marked" begin
         d, _ = compile_and_disasm(nw_plain_kernel,
                                   Tuple{Lava.LavaDeviceArray{UInt32,1}, Lava.LavaDeviceArray{UInt32,1}})
-        check_not(d, "NonWritable")
+        @test isempty(nonwritable_structs(d, "%uint"))
     end
 
     @testset "the NonWritable struct is not a shared {T} struct" begin
         # `{ulong}` is also the push-constant block; the read-only struct must not be it.
         d, _ = compile_and_disasm(nw_invariant_u64_kernel,
                                   Tuple{Lava.LavaDeviceArray{UInt64,1}, Lava.LavaDeviceArray{UInt64,1}})
-        s = only(nonwritable_structs(d))
+        s = only(nonwritable_structs(d, "%ulong"))
         check_not(d, "OpDecorate $s Block")
         check_not(d, "OpTypePointer PushConstant $s\n")
         check_count(d, "OpMemberDecorate $s 0 ", 2)   # Offset and NonWritable, nothing else
     end
 
     # Every indexing form `LavaDeviceArray` has, read through `Lava.Const`.
-    @testset "Lava.Const reads through a NonWritable member: $(nameof(f))" for (f, src) in (
-            (nw_const_2d!,        Lava.Const{Float32,2}),
-            (nw_const_cartesian!, Lava.Const{Float32,2}),
-            (nw_const_linear!,    Lava.Const{Float16,1}),
-            (nw_const_0d!,        Lava.Const{Float32,0}))
+    @testset "Lava.Const reads through a NonWritable member: $(nameof(f))" for (f, src, member) in (
+            (nw_const_2d!,        Lava.Const{Float32,2}, "%float"),
+            (nw_const_cartesian!, Lava.Const{Float32,2}, "%float"),
+            (nw_const_linear!,    Lava.Const{Float16,1}, "%half"),
+            (nw_const_0d!,        Lava.Const{Float32,0}, "%float"))
         d, _ = compile_and_disasm(f, Tuple{Lava.LavaDeviceArray{eltype(src),1}, src})
-        @test length(nonwritable_structs(d)) == 1
+        @test length(nonwritable_structs(d, member)) == 1
     end
 
     @testset "a composite element loads as the array does" begin
@@ -141,14 +147,14 @@ nonwritable_structs(d) = [m[1] for m in eachmatch(r"OpMemberDecorate (%\S+) 0 No
         # carried field by field.
         d, _ = compile_and_disasm(nw_const_composite!,
                                   Tuple{Lava.LavaDeviceArray{Float32,1}, Lava.Const{NWPair,1}})
-        check_not(d, "NonWritable")
+        @test isempty(nonwritable_structs(d, "%float"))
     end
 
     @testset "Float64 uses ordinary loads for RADV correctness" begin
         d, _ = compile_and_disasm(nw_const_linear!,
                                   Tuple{Lava.LavaDeviceArray{Float64,1}, Lava.Const{Float64,1}})
         check(d, "OpLoad %double")
-        check_not(d, "NonWritable")
+        @test isempty(nonwritable_structs(d, "%double"))
     end
 
     @testset "reinterpreting keeps the promise" begin

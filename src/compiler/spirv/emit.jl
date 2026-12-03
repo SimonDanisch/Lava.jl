@@ -8505,6 +8505,25 @@ function emit_glsl_ext_inst!(state::SPIRVEmitterState, inst::LLVM.CallInst, glsl
     state.value_map[inst] = result_id
 end
 
+"""
+    as_parameter!(state, arg, param, id) -> UInt32
+
+The id to pass `arg` (emitted as `id`) as `param`. A PhysicalStorageBuffer pointer whose
+emitted type is not the parameter's is cast to it, one PhysicalStorageBuffer pointer to
+another: a field of a kernel argument, which the kernel reads in place and types by the
+argument's struct, passed to a helper that types its parameter by its own loads.
+"""
+function as_parameter!(state::SPIRVEmitterState, arg::LLVM.Value, param::LLVM.Argument, id::UInt32)
+    arg.value_type isa LLVM.PointerType || return id
+    get_pointer_storage_class(param) == SC.PhysicalStorageBuffer || return id
+    get_pointer_storage_class(arg) == SC.PhysicalStorageBuffer || return id
+    want = function_parameter_type!(state, param)
+    want == map_pointer_type_for_value!(state.type_ctx, arg) && return id
+    cast = fresh_id!(state.mod)
+    encode_instruction!(state.mod.functions, Op.OpBitcast, want, cast, id)
+    return cast
+end
+
 function emit_direct_call!(state::SPIRVEmitterState, inst::LLVM.CallInst, called::LLVM.Function)
     fn_id = get!(state.value_map, called) do
         fresh_id!(state.mod)
@@ -8512,10 +8531,12 @@ function emit_direct_call!(state::SPIRVEmitterState, inst::LLVM.CallInst, called
 
     ops = inst.operands
     n_args = length(ops) - 1  # Last operand is the called function
+    params = collect(LLVM.parameters(called))
 
     arg_ids = UInt32[]
     for i in 1:n_args
-        push!(arg_ids, get_value_id!(state, ops[i]))
+        id = get_value_id!(state, ops[i])
+        push!(arg_ids, i <= length(params) ? as_parameter!(state, ops[i], params[i], id) : id)
     end
 
     result_ty_llvm = inst.value_type

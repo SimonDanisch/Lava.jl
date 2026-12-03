@@ -96,6 +96,7 @@ include("compiler/passes/pointer_phis.jl")     # merges of pointers into one arr
 include("compiler/target.jl")
 include("compiler/entry_wrapper.jl")
 include("compiler/passes/readonly_loads.jl")  # loads of read-only arguments, by provenance
+include("compiler/passes/argument_merges.jl")  # an argument's object copied where it meets a local
 include("compiler/compilation.jl")
 # Compiled kernels and stages, kept with their `CodeInstance`s.
 include("compiler/cache.jl")
