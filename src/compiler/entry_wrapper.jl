@@ -95,13 +95,9 @@ function wrap_entry_for_vulkan!(mod::LLVM.Module, entry::LLVM.Function;
     byval_llvm_sizes = zeros(Int, length(param_types))
     for (i, pt) in enumerate(param_types)
         pt isa LLVM.PointerType || continue
-        for attr in collect(entry.parameter_attributes[i])
-            if attr isa LLVM.TypeAttribute && attr.kind === :byval
-                byval_type = attr.value
-                byval_llvm_sizes[i] = Int(LLVM.API.LLVMABISizeOfType(dl, byval_type))
-                break
-            end
-        end
+        byval_type = param_type(entry, i, (:byval,))
+        byval_type === nothing && continue
+        byval_llvm_sizes[i] = Int(LLVM.API.LLVMABISizeOfType(dl, byval_type))
     end
 
     # Create push constant global: { i64 } in addrspace(2) → PushConstant storage
@@ -208,15 +204,11 @@ function wrap_entry_for_webgpu!(mod::LLVM.Module, entry::LLVM.Function)
     byval_sizes = zeros(Int, length(param_types))
     for (i, pt) in enumerate(param_types)
         pt isa LLVM.PointerType || continue
-        for attr in collect(entry.parameter_attributes[i])
-            if attr isa LLVM.TypeAttribute && attr.kind === :byval
-                byval_types[i] = attr.value
-                byval_sizes[i] = Int(LLVM.API.LLVMABISizeOfType(dl, attr.value))
-                break
-            end
-        end
-        byval_types[i] === nothing &&
+        byval_type = param_type(entry, i, (:byval,))
+        byval_type === nothing &&
             error("$(entry_name): argument $i is a pointer; a WebGPU kernel takes no device addresses")
+        byval_types[i] = byval_type
+        byval_sizes[i] = Int(LLVM.API.LLVMABISizeOfType(dl, byval_type))
     end
 
     arg_layout = Pair{Int,Int}[]

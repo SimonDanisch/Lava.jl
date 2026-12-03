@@ -27,9 +27,9 @@ end
 LoopInfo() = LoopInfo(Dict{LLVM.BasicBlock, Tuple{LLVM.BasicBlock, LLVM.BasicBlock}}())
 
 """
-The ids of a WebGPU module's bindings and the types an access into them needs:
-`heap` (set 0, binding 0) and `args` (set 0, binding 1), each a block of one
-runtime array of 32-bit words.
+IDs for a WebGPU module's argument buffer and heap array in descriptor set 0.
+The heaps start at binding 1. The argument binding depends on the shader stage.
+Both store 32-bit words.
 """
 struct WebGPUBindings
     heaps::UInt32           # the array of heaps

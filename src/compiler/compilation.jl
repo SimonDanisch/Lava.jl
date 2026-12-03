@@ -2048,14 +2048,7 @@ function compute_emitter(llvm_mod::LLVM.Module; enable_ray_query::Bool = false,
     spirv_mod = SPIRVModule()
     type_ctx = SPIRVTypeContext(spirv_mod, ptm)
 
-    # Setup module header. WebGPU: logical addressing, and no pointer selected or
-    # stored, which WGSL cannot express.
-    setup_memory_model!(spirv_mod; physical_storage_buffer = !features.webgpu)
-    require_capability!(spirv_mod, Cap.Shader)
-    if !features.webgpu
-        require_capability!(spirv_mod, Cap.VariablePointers)
-        require_extension!(spirv_mod, "SPV_KHR_variable_pointers")
-    end
+    setup_shader_module!(spirv_mod, features)
     if enable_ray_query
         setup_ray_query_capabilities!(spirv_mod)
     end
@@ -3195,6 +3188,10 @@ The type a pointer parameter declares it points at through one of the attributes
 function param_type(arg::LLVM.Argument, kinds = (:sret, :byval))
     fn = LLVM.parent(arg)
     i = findfirst(==(arg), collect(LLVM.parameters(fn)))
+    return param_type(fn, i, kinds)
+end
+
+function param_type(fn::LLVM.Function, i::Int, kinds)
     for attr in collect(fn.parameter_attributes[i])
         attr isa LLVM.TypeAttribute && attr.kind in kinds && return attr.value
     end

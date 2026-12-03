@@ -141,13 +141,7 @@ function emit_spirv_from_llvm_gfx(llvm_mod::LLVM.Module, entry_name::String,
     spirv_mod = SPIRVModule()
     type_ctx = SPIRVTypeContext(spirv_mod, ptm)
 
-    # Setup module header
-    setup_memory_model!(spirv_mod; physical_storage_buffer = !features.webgpu)
-    require_capability!(spirv_mod, Cap.Shader)
-    if !features.webgpu
-        require_capability!(spirv_mod, Cap.VariablePointers)
-        require_extension!(spirv_mod, "SPV_KHR_variable_pointers")
-    end
+    setup_shader_module!(spirv_mod, features)
 
     # Stage-specific capabilities
     if stage == :geometry

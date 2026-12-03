@@ -43,3 +43,14 @@ end
 
 # Content-hashed, so a frozen key that mixes it in is the same across sessions.
 Base.hash(f::TargetFeatures, h::UInt) = hash(f.webgpu, hash(f.ray_query, hash(:TargetFeatures, h)))
+
+"""Set the addressing model and pointer capabilities shared by compute and graphics shaders."""
+function setup_shader_module!(mod::SPIRVModule, features::TargetFeatures)
+    setup_memory_model!(mod; physical_storage_buffer = !features.webgpu)
+    require_capability!(mod, Cap.Shader)
+    if !features.webgpu
+        require_capability!(mod, Cap.VariablePointers)
+        require_extension!(mod, "SPV_KHR_variable_pointers")
+    end
+    return nothing
+end
