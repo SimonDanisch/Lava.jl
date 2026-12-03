@@ -64,3 +64,24 @@ end
     @test !occursin("4.2949673e+09", d)
     @test occursin(r"OpConstant %float -3\b", d)
 end
+
+function bl_float64_math!(out, input, op)
+    i = Int(KernelInterface.get_global_id().x)
+    @inbounds out[i] = op(input[i])
+    return nothing
+end
+
+@testset "Float64 transcendentals keep double precision" begin
+    array = Lava.LavaDeviceArray{Float64,1}
+    for (op, glsl, arithmetic) in ((log, "Log", "OpFDiv"), (exp, "Exp", "OpFMul"),
+                                   (exp2, "Exp2", "OpFMul"), (asin, "Asin", "OpFDiv"),
+                                   (acos, "Acos", "OpFDiv"), (atan, "Atan", "OpFDiv"))
+        @testset "$op" begin
+            d, _ = compile_and_disasm(bl_float64_math!, Tuple{array,array,typeof(op)})
+            @test occursin("OpCapability Float64", d)
+            @test occursin("$arithmetic %double ", d)
+            @test !occursin("OpTypeFloat 32", d)
+            @test !ext(d, glsl)
+        end
+    end
+end

@@ -135,7 +135,7 @@ macro broadcast_first_op(T_jl, T_ir, suffix)
         attributes #0 = { alwaysinline convergent }
     """
     quote
-        @inline function subgroup_broadcast_first(v::$(esc(T_jl)))
+        @inline function $(esc(:subgroup_broadcast_first))(v::$(esc(T_jl)))
             Base.llvmcall(($ir, "entry"), $(esc(T_jl)), Tuple{$(esc(T_jl))}, v)
         end
         push!(KNOWN_INTRINSICS, $llvm_name)

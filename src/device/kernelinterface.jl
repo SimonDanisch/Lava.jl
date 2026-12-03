@@ -121,6 +121,8 @@ const KI_SHFL_TYPES = (Float32, Float64, Int32, UInt32, Int64, UInt64)
 for T in KI_SHFL_TYPES
     @eval @lava_device_override @inline KI.shfl(val::$T, lane::Integer) =
         subgroup_shuffle(val, lane - one(lane))
+    @eval @lava_device_override @inline KI.shfl_xor(val::$T, mask::Integer) =
+        subgroup_shuffle_xor(val, mask)
     # KernelInterface 0.4: a lane whose source is past the sub-group keeps its own
     # value. SPIR-V leaves that lane undefined, so it is selected here.
     @eval @lava_device_override @inline function KI.shfl_down(val::$T, offset::Integer)
