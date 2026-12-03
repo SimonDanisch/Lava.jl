@@ -74,12 +74,8 @@ function build_pointee_type_map(mod::LLVM.Module)
         isempty(fn.blocks) && continue
         for (i, param) in enumerate(fn.parameters)
             param.value_type isa LLVM.PointerType || continue
-            for attr in collect(fn.parameter_attributes[i])
-                if attr isa LLVM.TypeAttribute && attr.kind === :byval
-                    set_pointee_type!(ptm, param, attr.value; priority=4)
-                    break
-                end
-            end
+            byval_type = param_type(fn, i, (:byval,))
+            byval_type === nothing || set_pointee_type!(ptm, param, byval_type; priority=4)
         end
     end
 

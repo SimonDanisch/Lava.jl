@@ -23,76 +23,83 @@
 # vocabulary and belongs here, whatever file it was sitting in.
 
 """
-    LavaDeviceArray{T,N}
+    PointerArray{T,N,P}
 
-Device-side isbits array representation for GPU kernels.
-
-The pointer is a Vulkan buffer device address, which is why this is a plain
-`Ptr{T}`: BDA is a 64-bit number in the shader's address space, so a kernel
-indexes it exactly as it would host memory and the emitter needs no separate
-descriptor path.
+Device-side array whose pointer type controls how loads, stores, and atomics
+access memory. `Ptr{T}` holds a device address and `HeapPtr{T}` addresses a
+WebGPU heap.
 """
-struct LavaDeviceArray{T,N} <: GPUArrays.AbstractDeviceArray{T,N}
-    ptr::Ptr{T}
+struct PointerArray{T,N,P<:Union{Ptr{T},HeapPtr{T}}} <: GPUArrays.AbstractDeviceArray{T,N}
+    ptr::P
     dims::NTuple{N,Int}
 end
 
-Base.size(a::LavaDeviceArray) = a.dims
+"""A device array backed by a buffer device address."""
+const LavaDeviceArray{T,N} = PointerArray{T,N,Ptr{T}}
+
+"""A device array backed by a WebGPU heap pointer."""
+const HeapDeviceArray{T,N} = PointerArray{T,N,HeapPtr{T}}
+
+LavaDeviceArray(ptr::Ptr{T}, dims::NTuple{N,Int}) where {T,N} = PointerArray(ptr, dims)
+HeapDeviceArray(ptr::HeapPtr{T}, dims::NTuple{N,Int}) where {T,N} = PointerArray(ptr, dims)
+
+Base.size(a::PointerArray) = a.dims
+Base.pointer(a::PointerArray) = a.ptr
+Base.pointer(a::PointerArray{T}, i::Integer) where {T} = a.ptr + (i - 1) * sizeof(T)
+Base.unsafe_convert(::Type{Ptr{T}}, a::LavaDeviceArray{T}) where {T} = a.ptr
 
 # The same memory as another element type, as `MtlDeviceArray` has it: a kernel
 # handed packed bytes reads them as words without its caller allocating a second
 # buffer. The first dimension scales by the size ratio, the pointer is the same.
-function Base.reinterpret(::Type{T}, a::LavaDeviceArray{S,N}) where {T,S,N}
+function Base.reinterpret(::Type{T}, a::PointerArray{S,N}) where {T,S,N}
     err = GPUArrays._reinterpret_exception(T, a)
     err === nothing || throw(err)
     d = a.dims
     n1 = div(d[1] * sizeof(S), sizeof(T))
-    return LavaDeviceArray{T,N}(reinterpret(Ptr{T}, a.ptr), (n1, Base.tail(d)...))
+    return PointerArray(reinterpret_pointer(T, a.ptr), (n1, Base.tail(d)...))
 end
 
-Base.pointer(a::LavaDeviceArray{T}) where {T} = a.ptr
-Base.pointer(a::LavaDeviceArray{T}, i::Integer) where {T} = a.ptr + (i - 1) * sizeof(T)
-Base.unsafe_convert(::Type{Ptr{T}}, a::LavaDeviceArray{T}) where {T} = a.ptr
+reinterpret_pointer(::Type{T}, p::Ptr) where {T} = reinterpret(Ptr{T}, p)
 
 # ── Device-side indexing for GPU arrays ──
 
 # 0D array indexing (used by broadcasting on scalar-wrapped arrays)
-@lava_device_override @inline function Base.getindex(a::LavaDeviceArray{T,0}) where T
+@lava_device_override @inline function Base.getindex(a::PointerArray{T,0}) where T
     unsafe_load(a.ptr)
 end
 
-@lava_device_override @inline function Base.setindex!(a::LavaDeviceArray{T,0}, v) where T
+@lava_device_override @inline function Base.setindex!(a::PointerArray{T,0}, v) where T
     unsafe_store!(a.ptr, convert(T, v))
     return v
 end
 
 # 0D with CartesianIndex (broadcast dispatches CartesianIndex{1} on 0D arrays). Not overlays:
 # they would overlap `CartesianIndex{N}` below, see `@lava_device_override`.
-@inline function Base.getindex(a::LavaDeviceArray{T,0}, I::CartesianIndex) where T
+@inline function Base.getindex(a::PointerArray{T,0}, I::CartesianIndex) where T
     unsafe_load(a.ptr)
 end
 
-@inline function Base.setindex!(a::LavaDeviceArray{T,0}, v, I::CartesianIndex) where T
+@inline function Base.setindex!(a::PointerArray{T,0}, v, I::CartesianIndex) where T
     unsafe_store!(a.ptr, convert(T, v))
     return v
 end
 
-# LavaDeviceArray{T,N} linear indexing via BDA pointer
-@lava_device_override @inline function Base.getindex(a::LavaDeviceArray{T}, i::Integer) where T
+# Linear indexing through the array's pointer
+@lava_device_override @inline function Base.getindex(a::PointerArray{T}, i::Integer) where T
     unsafe_load(a.ptr, i)
 end
 
-@lava_device_override @inline function Base.setindex!(a::LavaDeviceArray{T}, v, i::Integer) where T
+@lava_device_override @inline function Base.setindex!(a::PointerArray{T}, v, i::Integer) where T
     unsafe_store!(a.ptr, convert(T, v), i)
     return v
 end
 
 # CartesianIndex indexing for multi-dimensional broadcast support (any N)
-@lava_device_override @inline function Base.getindex(a::LavaDeviceArray{T,N}, I::CartesianIndex{N}) where {T,N}
+@lava_device_override @inline function Base.getindex(a::PointerArray{T,N}, I::CartesianIndex{N}) where {T,N}
     @inbounds unsafe_load(a.ptr, linear_index(a.dims, I))
 end
 
-@lava_device_override @inline function Base.setindex!(a::LavaDeviceArray{T,N}, v, I::CartesianIndex{N}) where {T,N}
+@lava_device_override @inline function Base.setindex!(a::PointerArray{T,N}, v, I::CartesianIndex{N}) where {T,N}
     @inbounds unsafe_store!(a.ptr, convert(T, v), linear_index(a.dims, I))
     return v
 end
@@ -108,13 +115,13 @@ end
 # `a[is[1], is[2], 2, 1]` with `is` from a delinearised loop index reads garbage.
 # That is how it reached GPUArrays' `vectorized_getindex` (host/indexing.jl:84),
 # silently truncating every strided `a[:, :, 2:2, :]`.
-@lava_device_override @inline function Base.getindex(a::LavaDeviceArray{T,N},
+@lava_device_override @inline function Base.getindex(a::PointerArray{T,N},
                                                      i1::Integer, i2::Integer,
                                                      Ir::Vararg{Integer}) where {T,N}
     @inbounds unsafe_load(a.ptr, linear_index(a.dims, CartesianIndex(i1, i2, Ir...)))
 end
 
-@lava_device_override @inline function Base.setindex!(a::LavaDeviceArray{T,N}, v,
+@lava_device_override @inline function Base.setindex!(a::PointerArray{T,N}, v,
                                                       i1::Integer, i2::Integer,
                                                       Ir::Vararg{Integer}) where {T,N}
     @inbounds unsafe_store!(a.ptr, convert(T, v),

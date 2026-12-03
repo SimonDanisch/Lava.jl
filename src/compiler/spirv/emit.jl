@@ -26,6 +26,18 @@ end
 
 LoopInfo() = LoopInfo(Dict{LLVM.BasicBlock, Tuple{LLVM.BasicBlock, LLVM.BasicBlock}}())
 
+"""
+IDs for a WebGPU module's argument buffer and heap array in descriptor set 0.
+The heaps start at binding 1. The argument binding depends on the shader stage.
+Both store 32-bit words.
+"""
+struct WebGPUBindings
+    heaps::UInt32           # the array of heaps
+    args::UInt32
+    uint::UInt32
+    heap_word_ptr::UInt32   # StorageBuffer pointer to one word
+end
+
 mutable struct SPIRVEmitterState
     # The SPIR-V module being built
     mod::SPIRVModule
@@ -202,6 +214,8 @@ mutable struct SPIRVEmitterState
     # an index shares its subexpressions with others, and narrowing each anew
     # repeated a shared DAG once per path through it.
     narrowed_index::Dict{Tuple{LLVM.Value, UInt32}, UInt32}
+    # A WebGPU module's heap and argument bindings (`emit_webgpu_bindings!`).
+    webgpu::Union{Nothing, WebGPUBindings}
 end
 
 function SPIRVEmitterState(mod::SPIRVModule, type_ctx::SPIRVTypeContext)
@@ -241,6 +255,7 @@ function SPIRVEmitterState(mod::SPIRVModule, type_ctx::SPIRVTypeContext)
         nothing,  # source_instruction_indices (function objects only)
         TargetFeatures(),  # features (set by the RT emitter from the job)
         Dict{Tuple{LLVM.Value, UInt32}, UInt32}(),  # narrowed_index
+        nothing,  # webgpu bindings
     )
 end
 
@@ -1449,6 +1464,48 @@ function scalar_bit_width(ty)
     return nothing
 end
 
+# LLVM can load a tuple's bytes as an integer when it carries the tuple through
+# an iteration phi. A constant table still has a typed array element in SPIR-V.
+function emit_packed_private_load!(state, ptr_id, array_ty::LLVM.ArrayType,
+                                   load_ty::LLVM.IntegerType, result_ty)
+    elem_ty = array_ty.element_type
+    bits = scalar_bit_width(elem_ty)
+    bits in (8, 16, 32) || return nothing
+    width = UInt32(load_ty.width)
+    n = Int(array_ty.length)
+    n >= 2 && width in (16, 32, 64) && n * bits == width || return nothing
+
+    mod = state.mod
+    elem_spirv = map_type!(state.type_ctx, elem_ty)
+    elem_int = emit_type_int!(mod, UInt32(bits), UInt32(0))
+    array_spirv = map_type!(state.type_ctx, array_ty)
+    raw = fresh_id!(mod)
+    encode_instruction!(mod.functions, Op.OpLoad, array_spirv, raw, ptr_id)
+    packed = UInt32(0)
+    for index in 0:n-1
+        lane = fresh_id!(mod)
+        encode_instruction!(mod.functions, Op.OpCompositeExtract, elem_spirv, lane, raw, UInt32(index))
+        if elem_spirv != elem_int
+            int_lane = fresh_id!(mod)
+            encode_instruction!(mod.functions, Op.OpBitcast, elem_int, int_lane, lane)
+            lane = int_lane
+        end
+        wide = fresh_id!(mod)
+        encode_instruction!(mod.functions, Op.OpUConvert, result_ty, wide, lane)
+        if index == 0
+            packed = wide
+        else
+            shift = emit_constant_uint!(mod, width, UInt64(index * bits))
+            high = fresh_id!(mod)
+            encode_instruction!(mod.functions, Op.OpShiftLeftLogical, result_ty, high, wide, shift)
+            combined = fresh_id!(mod)
+            encode_instruction!(mod.functions, Op.OpBitwiseOr, result_ty, combined, packed, high)
+            packed = combined
+        end
+    end
+    return packed
+end
+
 """
     emit_reconciled_scalar_load!(state, ptr_id, slot_ty, want_ty, sc) -> id
 
@@ -1724,6 +1781,16 @@ function emit_load!(state::SPIRVEmitterState, inst::LLVM.LoadInst)
         end
     else
         sc = get_pointer_storage_class(ptr)
+        if sc == SC.Private && !did_drill_for_load && !needs_bitcast && load_ty isa LLVM.IntegerType
+            pointee_ty = get_pointee_type(state.type_ctx.ptm, ptr)
+            if pointee_ty isa LLVM.ArrayType
+                packed = emit_packed_private_load!(state, ptr_id, pointee_ty, load_ty, result_ty)
+                if packed !== nothing
+                    state.value_map[inst] = packed
+                    return
+                end
+            end
+        end
         load_as_int_then_convert_to_ptr = false
         if (sc == SC.Workgroup || sc == SC.Function) && !did_drill_for_load
             # For Workgroup/Function loads: if load type doesn't match pointer's pointee type,
@@ -2108,6 +2175,16 @@ function member_path_at_offset!(path::Vector{Int}, ty::LLVM.StructType, target_o
         end
     end
     return nothing
+end
+
+# A vector component: logical pointers reach one through an access chain index.
+function member_path_at_offset!(path::Vector{Int}, ty::LLVM.VectorType, target_offset::Int, dl)
+    elem_size = Int(compute_type_size(ty.element_type, dl))
+    (elem_size == 0 || target_offset % elem_size != 0) && return nothing
+    k = target_offset ÷ elem_size
+    k < Int(LLVM.API.LLVMGetVectorSize(ty)) || return nothing
+    push!(path, k)
+    return ty.element_type
 end
 
 function member_path_at_offset!(path::Vector{Int}, ty::LLVM.LLVMType, target_offset::Int, dl)
@@ -4476,7 +4553,7 @@ function emit_byte_offset_gep!(state::SPIRVEmitterState, inst::LLVM.GetElementPt
                     # Record byte offset for alignment computation in store/load
                     state.psb_known_byte_offsets[inst] = const_offset
                     return
-                elseif elem_ty isa LLVM.ArrayType || elem_ty isa LLVM.StructType
+                elseif elem_ty isa LLVM.ArrayType || elem_ty isa LLVM.StructType || elem_ty isa LLVM.VectorType
                     # Sub-element access: decompose recursively through nested types
                     index_path, leaf_ty = member_path_at_offset(base_pointee, const_offset, state.data_layout)
                     if index_path !== nothing
@@ -5166,7 +5243,21 @@ function emit_byte_offset_gep!(state::SPIRVEmitterState, inst::LLVM.GetElementPt
             # E.g., gep i8, ptr (AccessChain array[a]), -4  →  AccessChain array[a + (-4/elemsize)]
             arr_base_id, static_path, prev_idx_id, arr_type = state.array_element_origin[base_ptr]
             if ops[2] isa LLVM.ConstantInt && convert(Int64, ops[2]) % elem_size != 0
-                function_ptr_offset_error(inst, "a byte offset into the middle of an element of $arr_type")
+                # Inside the element the base points to (a vector's component, a
+                # struct's field): an access chain from the element, not a step.
+                off = convert(Int64, ops[2])
+                elty = arr_type.element_type
+                path, leaf = 0 < off < compute_type_size(elty, state.data_layout) ?
+                    member_path_at_offset(elty, Int(off), state.data_layout) : (nothing, nothing)
+                path === nothing &&
+                    function_ptr_offset_error(inst, "a byte offset into the middle of an element of $arr_type")
+                leaf_ptr_ty = map_pointer_type!(state.type_ctx, map_type!(state.type_ctx, leaf), sc)
+                idx_ids = UInt32[emit_int_constant!(state, LLVM.IntType(32), Int64(k)) for k in path]
+                result_id = fresh_id!(state.mod)
+                encode_instruction!(state.mod.functions, Op.OpAccessChain, leaf_ptr_ty, result_id, base_id, idx_ids...)
+                state.value_map[inst] = result_id
+                set_pointee_type!(state.type_ctx.ptm, inst, leaf; priority = 4)
+                return
             end
             # idx_id is already byte_offset / elem_size (computed above as SDiv)
             # Convert idx_id to i32 for OpAccessChain
@@ -7618,6 +7709,10 @@ function emit_call!(state::SPIRVEmitterState, inst::LLVM.CallInst)
 
         if fn_name == "_lava_sdot4x8"
             return emit_lava_sdot4x8!(state, inst)
+        end
+
+        if startswith(fn_name, "_lava_wgpu_")
+            return emit_lava_wgpu!(state, inst, fn_name)
         end
 
         # Regular function call
