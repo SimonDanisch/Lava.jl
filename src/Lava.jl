@@ -118,8 +118,8 @@ include("device/ray_query_intrinsics.jl")
 include("device/gfx_intrinsics.jl")         # graphics builtins and stage I/O
 include("device/printf.jl")                 # @lava_printf through NonSemantic.DebugPrintf
 include("runtime/intrinsics.jl")
-include("device/heap.jl")                  # HeapPtr, HeapDeviceArray: memory on WebGPU
-include("device/devicearray.jl")            # LavaDeviceArray
+include("device/heap.jl")                  # HeapPtr: memory on WebGPU
+include("device/devicearray.jl")            # PointerArray and its device aliases
 include("device/constarray.jl")             # Const: a LavaDeviceArray the kernel only reads
 include("device/atomics.jl")
 include("device/subgroup.jl")

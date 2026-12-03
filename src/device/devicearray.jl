@@ -23,41 +23,43 @@
 # vocabulary and belongs here, whatever file it was sitting in.
 
 """
-    LavaDeviceArray{T,N}
+    PointerArray{T,N,P}
 
-Device-side isbits array representation for GPU kernels.
-
-The pointer is a Vulkan buffer device address, which is why this is a plain
-`Ptr{T}`: BDA is a 64-bit number in the shader's address space, so a kernel
-indexes it exactly as it would host memory and the emitter needs no separate
-descriptor path.
+Device-side array whose pointer type controls how loads, stores, and atomics
+access memory. `Ptr{T}` holds a device address and `HeapPtr{T}` addresses a
+WebGPU heap.
 """
-struct LavaDeviceArray{T,N} <: GPUArrays.AbstractDeviceArray{T,N}
-    ptr::Ptr{T}
+struct PointerArray{T,N,P<:Union{Ptr{T},HeapPtr{T}}} <: GPUArrays.AbstractDeviceArray{T,N}
+    ptr::P
     dims::NTuple{N,Int}
 end
 
-Base.size(a::LavaDeviceArray) = a.dims
+"""A device array backed by a buffer device address."""
+const LavaDeviceArray{T,N} = PointerArray{T,N,Ptr{T}}
+
+"""A device array backed by a WebGPU heap pointer."""
+const HeapDeviceArray{T,N} = PointerArray{T,N,HeapPtr{T}}
+
+LavaDeviceArray(ptr::Ptr{T}, dims::NTuple{N,Int}) where {T,N} = PointerArray(ptr, dims)
+HeapDeviceArray(ptr::HeapPtr{T}, dims::NTuple{N,Int}) where {T,N} = PointerArray(ptr, dims)
+
+Base.size(a::PointerArray) = a.dims
+Base.pointer(a::PointerArray) = a.ptr
+Base.pointer(a::PointerArray{T}, i::Integer) where {T} = a.ptr + (i - 1) * sizeof(T)
+Base.unsafe_convert(::Type{Ptr{T}}, a::LavaDeviceArray{T}) where {T} = a.ptr
 
 # The same memory as another element type, as `MtlDeviceArray` has it: a kernel
 # handed packed bytes reads them as words without its caller allocating a second
 # buffer. The first dimension scales by the size ratio, the pointer is the same.
-function Base.reinterpret(::Type{T}, a::LavaDeviceArray{S,N}) where {T,S,N}
+function Base.reinterpret(::Type{T}, a::PointerArray{S,N}) where {T,S,N}
     err = GPUArrays._reinterpret_exception(T, a)
     err === nothing || throw(err)
     d = a.dims
     n1 = div(d[1] * sizeof(S), sizeof(T))
-    return LavaDeviceArray{T,N}(reinterpret(Ptr{T}, a.ptr), (n1, Base.tail(d)...))
+    return PointerArray(reinterpret_pointer(T, a.ptr), (n1, Base.tail(d)...))
 end
 
-Base.pointer(a::LavaDeviceArray{T}) where {T} = a.ptr
-Base.pointer(a::LavaDeviceArray{T}, i::Integer) where {T} = a.ptr + (i - 1) * sizeof(T)
-Base.unsafe_convert(::Type{Ptr{T}}, a::LavaDeviceArray{T}) where {T} = a.ptr
-
-"""Device arrays indexed through their `ptr`: a device address, or a heap offset on WebGPU
-(`HeapDeviceArray`). Indexing is the same for both; the pointer type's
-`unsafe_load`/`unsafe_store!` decide what a memory access is."""
-const PointerArray{T,N} = Union{LavaDeviceArray{T,N}, HeapDeviceArray{T,N}}
+reinterpret_pointer(::Type{T}, p::Ptr) where {T} = reinterpret(Ptr{T}, p)
 
 # ── Device-side indexing for GPU arrays ──
 

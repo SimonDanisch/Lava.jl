@@ -60,6 +60,7 @@ end
 
 Base.:+(p::HeapPtr{T}, n::Integer) where {T} = HeapPtr{T}(p.offset + (n % UInt32), p.heap)
 Base.:-(p::HeapPtr{T}, n::Integer) where {T} = HeapPtr{T}(p.offset - (n % UInt32), p.heap)
+reinterpret_pointer(::Type{T}, p::HeapPtr) where {T} = HeapPtr{T}(p.offset, p.heap)
 
 """The heap word holding byte `byte` of a heap."""
 @inline heapword(byte::UInt32) = byte >> 2
@@ -334,27 +335,4 @@ end
     c = reinterpret(UInt32, convert(T, cmp))
     old = heapatomic_cas(p.heap, heapword(p.offset), c, reinterpret(UInt32, convert(T, new)))
     return (; old = reinterpret(T, old), success = old == c)
-end
-
-"""
-    HeapDeviceArray{T,N}
-
-The kernel's view of an array on a WebGPU device: where its first element is in a
-heap, and its dimensions. Indexed like `LavaDeviceArray`.
-"""
-struct HeapDeviceArray{T,N} <: GPUArrays.AbstractDeviceArray{T,N}
-    ptr::HeapPtr{T}
-    dims::NTuple{N,Int}
-end
-
-Base.size(a::HeapDeviceArray) = a.dims
-Base.pointer(a::HeapDeviceArray{T}) where {T} = a.ptr
-Base.pointer(a::HeapDeviceArray{T}, i::Integer) where {T} = a.ptr + (i - 1) * sizeof(T)
-
-function Base.reinterpret(::Type{T}, a::HeapDeviceArray{S,N}) where {T,S,N}
-    err = GPUArrays._reinterpret_exception(T, a)
-    err === nothing || throw(err)
-    d = a.dims
-    n1 = div(d[1] * sizeof(S), sizeof(T))
-    return HeapDeviceArray{T,N}(HeapPtr{T}(a.ptr.offset, a.ptr.heap), (n1, Base.tail(d)...))
 end

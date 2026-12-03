@@ -5,6 +5,22 @@ end
 import .SPIRVTestUtils: compile_and_disasm
 include(joinpath(@__DIR__, "..", "fixtures", "memory_kernels.jl"))
 
+@testset "Device array pointer representations" begin
+    bda = Ptr{UInt32}(UInt(0x100))
+    heap = Lava.HeapPtr{UInt32}(0x100, 2)
+    for (array, ptr, byteptr) in (
+        (Lava.LavaDeviceArray(bda, (2, 3)), bda, Ptr{UInt8}(bda)),
+        (Lava.HeapDeviceArray(heap, (2, 3)), heap, Lava.HeapPtr{UInt8}(0x100, 2)),
+    )
+        @test isbitstype(typeof(array))
+        @test fieldoffset(typeof(array), 2) == sizeof(ptr)
+        @test pointer(array, 2) === ptr + 4
+        bytes = @inferred reinterpret(UInt8, array)
+        @test size(bytes) == (8, 3)
+        @test pointer(bytes) === byteptr
+    end
+end
+
 @testset "Memory copies and aggregate indexing" begin
     byte_array = Lava.LavaDeviceArray{UInt8,1}
     for overlap in (Val(false), Val(true))
