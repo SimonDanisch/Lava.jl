@@ -39,7 +39,8 @@ function srcmap_complex!(A::LavaDeviceArray{Float32,1}, B::LavaDeviceArray{Float
         if result > threshold
             A[i] = result
         else
-            A[i] = threshold
+            # Use a distinct destination to keep both source locations after optimization.
+            B[i] = threshold
         end
     end
     return nothing
