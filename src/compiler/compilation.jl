@@ -497,7 +497,7 @@ function lava_compile_full(@nospecialize(f), @nospecialize(tt);
         wrapper_fn = mod.functions[wrapper_name]
 
         # LLVM passes
-        run_llvm_passes!(mod, wrapper_fn; kernelname = entry_name)
+        run_llvm_passes!(mod, wrapper_fn; kernelname = entry_name, slots = argument_slots(job, entry_fn, push_info))
         post_pass_ir = string(mod)
 
         # SPIR-V emission
@@ -545,7 +545,7 @@ function lava_compile_gfx_full(@nospecialize(f), @nospecialize(tt);
 
         # GFX shader emission has no multi-OpFunction walker, so this path
         # collapses the module into one.
-        run_llvm_passes!(mod, wrapper_fn; force_inline_all=true)
+        run_llvm_passes!(mod, wrapper_fn; force_inline_all=true, slots = argument_slots(job, entry_fn, push_info))
         post_pass_ir = string(mod)
 
         spirv_bytes, source_map = emit_spirv_from_llvm_gfx(mod, wrapper_name, stage; config=config)
@@ -722,11 +722,11 @@ function lava_gpu_kernel(mod::LLVM.Module, meta, job::GPUCompiler.CompilerJob;
         # The wrapper function is now the entry point
         wrapper_fn = mod.functions[wrapper_name]
         # Before the passes inline the kernel into the wrapper and its parameters go.
-        readonly = readonly_slots(job, entry_fn, push_info)
+        slots = argument_slots(job, entry_fn, push_info)
 
         # ── Stage 1: LLVM passes ──
         timed_phase("stage", "run_llvm_passes!") do
-            run_llvm_passes!(mod, wrapper_fn; force_inline_all, kernelname = entry_name, readonly)
+            run_llvm_passes!(mod, wrapper_fn; force_inline_all, kernelname = entry_name, slots)
         end
         # After the structurizer, whose Flow blocks merge pointers too.
         webgpu && timed_phase("stage", "index_pointer_phis!") do
@@ -866,16 +866,16 @@ function lava_compile_gfx_shader(@nospecialize(f), @nospecialize(tt);
                                    job::GPUCompiler.CompilerJob=lava_gfx_job(f, tt))
     GPUCompiler.JuliaContext() do ctx
         mod, meta = lava_llvm(job)
-        return gfx_shader(mod, meta; stage, config, validate, features = job.config.params.features)
+        return gfx_shader(mod, meta, job; stage, config, validate, features = job.config.params.features)
     end
 end
 
 """
-    gfx_shader(mod, meta; stage, config, validate) -> LavaGfxShader
+    gfx_shader(mod, meta, job; stage, config, validate) -> LavaGfxShader
 
-Graphics stage `stage` of the module GPUCompiler made of its job (`lava_llvm`). Consumes `mod`.
+Graphics stage `stage` of the module GPUCompiler made of `job` (`lava_llvm`). Consumes `mod`.
 """
-function gfx_shader(mod::LLVM.Module, meta; stage::Symbol, config, validate::Bool,
+function gfx_shader(mod::LLVM.Module, meta, job::GPUCompiler.CompilerJob; stage::Symbol, config, validate::Bool,
                     features::TargetFeatures = TargetFeatures())
     entry_fn = meta.entry
     entry_name = entry_fn.name
@@ -889,7 +889,7 @@ function gfx_shader(mod::LLVM.Module, meta; stage::Symbol, config, validate::Boo
 
     # LLVM passes; GFX emit has no multi-OpFunction walker, so the module
     # collapses into one.
-    run_llvm_passes!(mod, wrapper_fn; force_inline_all=true)
+    run_llvm_passes!(mod, wrapper_fn; force_inline_all=true, slots = argument_slots(job, entry_fn, push_info))
     if features.webgpu
         index_pointer_phis!(wrapper_fn)
         gatethrown!(wrapper_fn)
@@ -1034,7 +1034,7 @@ end
 function run_llvm_passes!(mod::LLVM.Module, entry_fn::LLVM.Function;
                            force_inline_all::Bool=false,
                            kernelname::AbstractString="",
-                           readonly::Vector{ReadonlySlot}=ReadonlySlot[])
+                           slots::Vector{ArgumentSlot}=ArgumentSlot[])
     # ── CFG cleanup ──
     # Verify IR after each custom pass to catch corruption early.
     # Only in debug mode — verify is cheap but adds up across 30+ passes.
@@ -1142,8 +1142,11 @@ function run_llvm_passes!(mod::LLVM.Module, entry_fn::LLVM.Function;
     checkpoint("InstCombine+SROA+InstCombine")
 
     # The kernel is one function with its accesses promoted out of allocas: follow each
-    # read-only argument from the argument buffer to its loads.
-    mark_readonly_loads!(mod, entry_fn, readonly)
+    # argument from the argument buffer to its loads. First the objects of arguments a
+    # choice merges with locals get local copies, read like the rest.
+    copy_merged_arguments!(mod, entry_fn, slots)
+    verify_ir!("copy_merged_arguments")
+    mark_readonly_loads!(mod, entry_fn, slots)
     verify_ir!("mark_readonly_loads")
     checkpoint("mark_readonly_loads!")
 

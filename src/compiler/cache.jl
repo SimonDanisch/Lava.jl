@@ -343,7 +343,7 @@ function persisted_gfx_shader(job::GPUCompiler.CompilerJob; stage::Symbol, confi
     GPUCompiler.JuliaContext() do ctx
         mod, meta = lava_llvm(job)
         return persisted("Lava/gfx", mod, stage, config) do
-            gfx_shader(mod, meta; stage, config, validate = true)
+            gfx_shader(mod, meta, job; stage, config, validate = true)
         end
     end
 end

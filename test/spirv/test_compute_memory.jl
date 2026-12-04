@@ -166,24 +166,27 @@ import .SPIRVTestUtils: check, check_not, check_dag, check_sequence, check_count
         d, _ = compile_and_disasm(stored_read, Tuple{DA{Float32,1}, DA{DA{Float32,1},1}})
         check(d, "OpLoad %float")
         # Julia 1.13 may load a stored array's address as an integer; a table of raw
-        # pointers is a `load ptr` chain on every version. Three levels of address,
-        # every one a typed PhysicalStorageBuffer pointer.
+        # pointers is a `load ptr` chain on every version. The stored pointer is read
+        # through a typed PhysicalStorageBuffer pointer to it, as one.
         function stored_ptr_read(out, table)
             i = Lava.lava_global_invocation_id_x() + 1
             @inbounds out[i] = unsafe_load(table[1], i)
             return nothing
         end
         d, _ = compile_and_disasm(stored_ptr_read, Tuple{DA{Float32,1}, DA{Ptr{Float32},1}})
-        check(d, "%_ptr_PhysicalStorageBuffer__ptr_PhysicalStorageBuffer__ptr_PhysicalStorageBuffer_float")
+        check(d, "%_ptr_PhysicalStorageBuffer__ptr_PhysicalStorageBuffer_float")
+        check(d, "OpLoad %_ptr_PhysicalStorageBuffer_float")
 
-        # A handle at a computed slot, and a handle WRITTEN by the kernel.
+        # A handle at a computed slot, and a handle WRITTEN by the kernel. The table
+        # and the arrays it holds are one LLVM struct, so the table's data is a byte
+        # pointer (`struct_ptr_member_pointee`); each handle loaded is a pointer.
         function stored_dyn(out, table, j::Int32)
             i = Lava.lava_global_invocation_id_x() + 1
             @inbounds out[i] = table[j][i] + table[j + Int32(1)][i]
             return nothing
         end
         d, _ = compile_and_disasm(stored_dyn, Tuple{DA{Float32,1}, DA{DA{Float32,1},1}, Int32})
-        check(d, "%_ptr_PhysicalStorageBuffer__ptr_PhysicalStorageBuffer_float")
+        check(d, "OpLoad %float")
         function stored_write(table, src)
             @inbounds table[2] = src
             return nothing

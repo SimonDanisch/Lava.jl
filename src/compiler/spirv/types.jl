@@ -77,6 +77,12 @@ function build_pointee_type_map(mod::LLVM.Module)
             byval_type = param_type(fn, i, (:byval,))
             byval_type === nothing || set_pointee_type!(ptm, param, byval_type; priority=4)
         end
+        # The same for a kernel argument the entry wrapper reads in place: the load of
+        # its address carries the type the `byval` parameter had.
+        for bb in fn.blocks, inst in bb.instructions
+            T = argumentpointee(inst)
+            T === nothing || set_pointee_type!(ptm, inst, T; priority=4)
+        end
     end
 
     # 4. Call-site propagation: if a call passes a pointer arg with a known
@@ -1014,7 +1020,7 @@ end
 What the pointer member `member_idx` of `struct_ty` points to in the struct's
 SPIR-V DEFINITION: the pointee the module scan recorded for it
 (`struct_ptr_members`), or `i8` — the generic byte pointer — when nothing was
-recorded or the recorded pointee leads back to `struct_ty`.
+recorded, the recorded pointee is an opaque pointer, or it leads back to `struct_ty`.
 
 One function, because two places need the answer and must agree: the struct's
 definition (`map_struct_ptr_member!`), and the `OpAccessChain` that reaches the
@@ -1040,6 +1046,8 @@ function struct_ptr_member_pointee(ctx::SPIRVTypeContext, struct_ty::LLVM.Struct
     info = get(ctx.struct_ptr_members, (struct_ty, member_idx), nothing)
     info === nothing && return LLVM.Int8Type()
     pointee = first(info)
+    # A pointer to pointers, opaque: what those point to is each loaded value's own type.
+    pointee isa LLVM.PointerType && return LLVM.Int8Type()
     reaches_type(ctx, pointee, struct_ty, Set{LLVM.LLVMType}()) && return LLVM.Int8Type()
     return pointee
 end

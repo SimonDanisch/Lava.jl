@@ -340,14 +340,45 @@ function diloc_outermost_walk(dbg::LLVM.DILocation, cache)
     # An outer link wins over this one, exactly as the original loop's
     # `best_file`/`best_line` overwrite did. A parent whose line is 0 ends the
     # chain, so it and anything beyond it are not considered.
+    own = diloc_own(dbg)
     if parent isa LLVM.DILocation && parent.line != 0
         outer = diloc_outermost(parent, cache)
-        outer === nothing || return outer
+        outer === nothing || return expansion_line(dbg, own, outer, parent)
     end
+    return own
+end
+
+"The file and line of the link `dbg` itself, or `nothing` without either."
+function diloc_own(dbg::LLVM.DILocation)
     line = dbg.line
     line == 0 && return nothing
     file = diloc_file(dbg)
     return isempty(file) ? nothing : (file, Int(line))
+end
+
+"""
+    expansion_line(dbg, own, outer, parent) -> (file, line)
+
+The location of a link whose chain further out found `outer`. That is `outer`, except where
+`dbg` is the code a macro's expansion put into the function `outer` is in: a link of a
+"macro expansion" in the same file, right under the link `outer` comes from (`parent`).
+Julia 1.14 gives an expansion a frame of its own, inlined at the line of the macro call, so
+everything in an `@inbounds begin ... end` would map to its first line; this keeps the line
+the code is written on, as Julia up to 1.13 reported it.
+"""
+function expansion_line(dbg::LLVM.DILocation, own, outer::Tuple{String,Int}, parent::LLVM.DILocation)
+    own === nothing && return outer
+    first(own) == first(outer) && outer == diloc_own(parent) && is_macro_expansion(dbg) || return outer
+    return own
+end
+
+"""
+Whether `dbg` is in the frame Julia makes for a macro's expansion: a subprogram named so
+(Julia's code generator gives every frame a subprogram as its scope, no lexical blocks).
+"""
+function is_macro_expansion(dbg::LLVM.DILocation)
+    scope = dbg.scope
+    return scope isa LLVM.DISubprogram && startswith(something(scope.name, ""), "macro expansion")
 end
 
 """
@@ -369,6 +400,8 @@ function extract_source_location_legacy(dbg::LLVM.DILocation)
     # Base function (pointer.jl, float.jl, etc.).
     best_file = diloc_file(dbg)
     best_line = Int(line)
+    # the link the best location is from
+    best = dbg
 
     loc = dbg
     while true
@@ -388,11 +421,25 @@ function extract_source_location_legacy(dbg::LLVM.DILocation)
         if !isempty(f)
             best_file = f
             best_line = Int(il)
+            best = inlined
         end
         loc = inlined
     end
 
     isempty(best_file) && return nothing
+    # A macro's expansion inside the best link's function, in its file, is that function's
+    # code at its own line (`expansion_line`); an expansion in that one may follow, and so on.
+    chain = LLVM.DILocation[]
+    loc = dbg
+    while loc !== best
+        push!(chain, loc)
+        loc = loc.inlined_at
+    end
+    for link in Iterators.reverse(chain)
+        own = diloc_own(link)
+        (own !== nothing && first(own) == best_file && is_macro_expansion(link)) || break
+        best_line = last(own)
+    end
     return (best_file, best_line)
 end
 
@@ -8505,6 +8552,25 @@ function emit_glsl_ext_inst!(state::SPIRVEmitterState, inst::LLVM.CallInst, glsl
     state.value_map[inst] = result_id
 end
 
+"""
+    as_parameter!(state, arg, param, id) -> UInt32
+
+The id to pass `arg` (emitted as `id`) as `param`. A PhysicalStorageBuffer pointer whose
+emitted type is not the parameter's is cast to it, one PhysicalStorageBuffer pointer to
+another: a field of a kernel argument, which the kernel reads in place and types by the
+argument's struct, passed to a helper that types its parameter by its own loads.
+"""
+function as_parameter!(state::SPIRVEmitterState, arg::LLVM.Value, param::LLVM.Argument, id::UInt32)
+    arg.value_type isa LLVM.PointerType || return id
+    get_pointer_storage_class(param) == SC.PhysicalStorageBuffer || return id
+    get_pointer_storage_class(arg) == SC.PhysicalStorageBuffer || return id
+    want = function_parameter_type!(state, param)
+    want == map_pointer_type_for_value!(state.type_ctx, arg) && return id
+    cast = fresh_id!(state.mod)
+    encode_instruction!(state.mod.functions, Op.OpBitcast, want, cast, id)
+    return cast
+end
+
 function emit_direct_call!(state::SPIRVEmitterState, inst::LLVM.CallInst, called::LLVM.Function)
     fn_id = get!(state.value_map, called) do
         fresh_id!(state.mod)
@@ -8512,10 +8578,12 @@ function emit_direct_call!(state::SPIRVEmitterState, inst::LLVM.CallInst, called
 
     ops = inst.operands
     n_args = length(ops) - 1  # Last operand is the called function
+    params = collect(LLVM.parameters(called))
 
     arg_ids = UInt32[]
     for i in 1:n_args
-        push!(arg_ids, get_value_id!(state, ops[i]))
+        id = get_value_id!(state, ops[i])
+        push!(arg_ids, i <= length(params) ? as_parameter!(state, ops[i], params[i], id) : id)
     end
 
     result_ty_llvm = inst.value_type

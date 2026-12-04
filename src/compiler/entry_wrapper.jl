@@ -40,6 +40,33 @@ PushConstantInfo(name, push_size, arg_buffer_size, arg_layout, byval_sizes) =
                      [first(p) for p in arg_layout])
 
 """
+    argumentaddress!(load, T, size) -> load
+
+Mark `load`, of the address of an argument's bytes, with what is known of them: an
+argument of LLVM type `T`, `size` bytes, 8-aligned (Mantle's `pack_arg!` places them so
+in the argument buffer), never null. What the `byval` parameter said: LLVM may read them
+speculatively, and the emitter's pointee types (`argumentpointee`) start from `T` where
+a helper takes the argument by reference.
+"""
+function argumentaddress!(load::LLVM.LoadInst, T::LLVM.LLVMType, size::Int)
+    i64(x) = LLVM.ConstantInt(LLVM.Int64Type(), x)
+    md = LLVM.metadata(load)
+    md[LLVM.MD_dereferenceable] = LLVM.MDNode([i64(size)])
+    md[LLVM.MD_align] = LLVM.MDNode([i64(8)])
+    md[LLVM.MD_nonnull] = LLVM.MDNode(LLVM.Metadata[])
+    md[LLVM.MD_noundef] = LLVM.MDNode(LLVM.Metadata[])
+    md["lava.pointee"] = LLVM.MDNode([LLVM.PoisonValue(T)])
+    return load
+end
+
+"""The LLVM type of the argument whose address `inst` loads (`argumentaddress!`), or `nothing`."""
+argumentpointee(::LLVM.Instruction) = nothing
+function argumentpointee(load::LLVM.LoadInst)
+    node = get(LLVM.metadata(load), "lava.pointee", nothing)
+    return node === nothing ? nothing : LLVM.value_type(LLVM.Value(only(LLVM.operands(node))))
+end
+
+"""
     wrap_entry_for_vulkan!(mod, entry; workgroup_size, exceptions = false) -> PushConstantInfo
 
 Transform the LLVM module so the entry point is a void() function that
@@ -93,11 +120,19 @@ function wrap_entry_for_vulkan!(mod::LLVM.Module, entry::LLVM.Function;
     # Multiple byval args with padding gaps cause inline data overlap in the arg buffer.
     dl = mod.datalayout
     byval_llvm_sizes = zeros(Int, length(param_types))
+    byval_types = Vector{Union{Nothing,LLVM.LLVMType}}(nothing, length(param_types))
     for (i, pt) in enumerate(param_types)
         pt isa LLVM.PointerType || continue
         byval_type = param_type(entry, i, (:byval,))
         byval_type === nothing && continue
+        byval_types[i] = byval_type
         byval_llvm_sizes[i] = Int(LLVM.API.LLVMABISizeOfType(dl, byval_type))
+        # Read in place, from the argument buffer: nothing writes it while the kernel
+        # runs, and Julia does not write into an argument. As `byval`, inlining the
+        # entry would copy it into a local, and SROA would turn the copy into a load of
+        # every field at the top of the kernel, each live until its last use (up to 81
+        # spilled scalar registers in a shading kernel of Hikari's).
+        delete!(entry.parameter_attributes[i], :byval)
     end
 
     # Create push constant global: { i64 } in addrspace(2) → PushConstant storage
@@ -141,7 +176,18 @@ function wrap_entry_for_vulkan!(mod::LLVM.Module, entry::LLVM.Function;
         for (i, pt) in enumerate(param_types)
             field_offset = arg_layout[i].first
 
-            if pt isa LLVM.PointerType
+            if pt isa LLVM.PointerType && byval_llvm_sizes[i] > 0
+                # An argument passed by reference: the slot holds the address of its
+                # bytes, read in place.
+                addr = LLVM.add!(builder, bda_int,
+                                 LLVM.ConstantInt(T_i64, field_offset),
+                                 "arg$(i)_addr")
+                field_ptr = LLVM.inttoptr!(builder, addr, T_ptr_as1, "arg$(i)_ptr")
+                ptr_val = LLVM.load!(builder, pt, field_ptr, "arg$(i)")
+                ptr_val.alignment = 8
+                argumentaddress!(ptr_val, byval_types[i], byval_llvm_sizes[i])
+                push!(args, ptr_val)
+            elseif pt isa LLVM.PointerType
                 # Pointer arg: load i64 BDA from buffer, inttoptr to ptr
                 addr = LLVM.add!(builder, bda_int,
                                  LLVM.ConstantInt(T_i64, field_offset),
