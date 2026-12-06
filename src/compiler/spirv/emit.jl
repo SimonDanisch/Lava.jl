@@ -41,13 +41,14 @@ end
 """
 An element step off a PSB root, as `emit_psb_ptr_arithmetic!` records it: `index`
 elements from `root`. `anchored`: the root is a pointer the kernel loaded.
-`proven`: the index cannot be negative (`nonnegative`).
+`lo`, `hi`: bounds of the index (`valuerange`).
 """
 struct PSBChain
     root::UInt32
     index::UInt32
     anchored::Bool
-    proven::Bool
+    lo::Int128
+    hi::Int128
 end
 
 mutable struct SPIRVEmitterState
@@ -5825,46 +5826,157 @@ function infer_inner_ptr_pointee(gep_or_load::LLVM.Instruction, ptm::Union{Point
 end
 
 """
-    nonnegative(v) -> Bool
+    valuerange(v) -> (lo, hi)
 
-Whether the integer `v` is provably at least 0 read as a signed number: a constant
-that is, a zero extension, an `and` with an operand that is, a logical shift right
-by a positive constant, an `or`, `xor`, signed division, select, or sum, product or
-left shift without signed wrap of operands that are, a sign extension, arithmetic
-shift or signed remainder of one that is. A phi is assumed non-negative while its
-own incoming values are being proven: induction over the iterations of its loop.
-`false` when it cannot tell.
+Bounds of the integer `v` read as a signed number, as `Int128`s: those of a constant,
+of an extension or truncation, a sum, difference, product, shift, `and`, `or`, `xor`,
+division, remainder or select from its operands', where a result that may wrap has
+its width's whole range (cut to the bounds without wrapping where a signed wrap is
+poison, `nsw`). A phi is assumed non-negative while its own incoming values are
+bounded: induction over the iterations of its loop, so it keeps their bounds where all
+of them are non-negative under that assumption. The whole range of `v`'s width when it
+cannot tell, and of 128 bits for wider integers and other values.
 """
-nonnegative(v::LLVM.Value) = nonnegative(v, LLVM.PHIInst[], 16)
+valuerange(v::LLVM.Value) = valuerange(v, LLVM.PHIInst[], 16)
 
-nonnegative(::LLVM.Value, phis, depth) = false
-nonnegative(c::LLVM.ConstantInt, phis, depth) = convert(Int64, c) >= 0
-nonnegative(::LLVM.ZExtInst, phis, depth) = true
-nonnegative(v::Union{LLVM.SExtInst,LLVM.AShrInst,LLVM.SRemInst}, phis, depth) =
-    depth > 0 && nonnegative(LLVM.operands(v)[1], phis, depth - 1)
-nonnegative(v::LLVM.AndInst, phis, depth) =
-    depth > 0 && any(o -> nonnegative(o, phis, depth - 1), LLVM.operands(v))
-nonnegative(v::Union{LLVM.OrInst,LLVM.XorInst,LLVM.SDivInst}, phis, depth) =
-    depth > 0 && all(o -> nonnegative(o, phis, depth - 1), LLVM.operands(v))
-nonnegative(v::Union{LLVM.AddInst,LLVM.MulInst}, phis, depth) =
-    depth > 0 && LLVM.nsw(v) && all(o -> nonnegative(o, phis, depth - 1), LLVM.operands(v))
-nonnegative(v::LLVM.ShlInst, phis, depth) =
-    depth > 0 && LLVM.nsw(v) && nonnegative(LLVM.operands(v)[1], phis, depth - 1)
-nonnegative(v::LLVM.LShrInst, phis, depth) =
-    positive(LLVM.operands(v)[2]) || (depth > 0 && nonnegative(LLVM.operands(v)[1], phis, depth - 1))
-nonnegative(v::LLVM.SelectInst, phis, depth) =
-    depth > 0 && all(o -> nonnegative(o, phis, depth - 1), LLVM.operands(v)[2:3])
-function nonnegative(v::LLVM.PHIInst, phis, depth)
-    v in phis && return true
-    depth > 0 || return false
-    push!(phis, v)
-    proven = all(((x, _),) -> nonnegative(x, phis, depth - 1), LLVM.incoming(v))
-    pop!(phis)
-    return proven
+function widthrange(ty::LLVM.LLVMType)
+    ty isa LLVM.IntegerType && LLVM.width(ty) <= 64 || return (typemin(Int128), typemax(Int128))
+    w = LLVM.width(ty)
+    return (-(Int128(1) << (w - 1)), (Int128(1) << (w - 1)) - 1)
+end
+widthrange(v::LLVM.Value) = widthrange(LLVM.value_type(v))
+narrow(v::LLVM.Value) = LLVM.value_type(v) isa LLVM.IntegerType && LLVM.width(LLVM.value_type(v)) <= 64
+
+# The bounds `(lo, hi)` of a result computed without wrapping, as the value `v` has them.
+function wrapped(v::LLVM.Value, (lo, hi), nsw::Bool)
+    flo, fhi = widthrange(v)
+    flo <= lo && hi <= fhi && return (lo, hi)
+    nsw && max(lo, flo) <= min(hi, fhi) && return (max(lo, flo), min(hi, fhi))
+    return (flo, fhi)
 end
 
-positive(c::LLVM.ConstantInt) = convert(Int64, c) > 0
-positive(::LLVM.Value) = false
+operandranges(v, phis, depth) = [valuerange(o, phis, depth - 1) for o in LLVM.operands(v)]
+# The largest number with no more bits than the non-negative `hi`.
+bitbound(hi) = (Int128(1) << (64 - leading_zeros(UInt64(hi)))) - 1
+
+valuerange(v::LLVM.Value, phis, depth) = widthrange(v)
+function valuerange(c::LLVM.ConstantInt, phis, depth)
+    narrow(c) || return widthrange(c)
+    x = Int128(convert(Int64, c))
+    return (x, x)
+end
+function valuerange(v::LLVM.ZExtInst, phis, depth)
+    x = LLVM.operands(v)[1]
+    narrow(v) && narrow(x) || return widthrange(v)
+    lo, hi = depth > 0 ? valuerange(x, phis, depth - 1) : widthrange(x)
+    return lo >= 0 ? (lo, hi) : (Int128(0), (Int128(1) << LLVM.width(LLVM.value_type(x))) - 1)
+end
+function valuerange(v::LLVM.SExtInst, phis, depth)
+    x = LLVM.operands(v)[1]
+    narrow(v) || return widthrange(v)
+    return depth > 0 ? valuerange(x, phis, depth - 1) : widthrange(x)
+end
+function valuerange(v::Union{LLVM.TruncInst,LLVM.FreezeInst}, phis, depth)
+    (depth > 0 && narrow(v)) || return widthrange(v)
+    lo, hi = valuerange(LLVM.operands(v)[1], phis, depth - 1)
+    flo, fhi = widthrange(v)
+    return flo <= lo && hi <= fhi ? (lo, hi) : (flo, fhi)
+end
+function valuerange(v::Union{LLVM.AddInst,LLVM.SubInst,LLVM.MulInst}, phis, depth)
+    (depth > 0 && narrow(v)) || return widthrange(v)
+    (alo, ahi), (blo, bhi) = operandranges(v, phis, depth)
+    bounds = v isa LLVM.AddInst ? (alo + blo, ahi + bhi) :
+             v isa LLVM.SubInst ? (alo - bhi, ahi - blo) :
+             extrema((alo * blo, alo * bhi, ahi * blo, ahi * bhi))
+    return wrapped(v, bounds, LLVM.nsw(v))
+end
+function valuerange(v::LLVM.ShlInst, phis, depth)
+    (depth > 0 && narrow(v)) || return widthrange(v)
+    x, k = LLVM.operands(v)
+    lo, hi = valuerange(x, phis, depth - 1)
+    w = LLVM.width(LLVM.value_type(v))
+    if k isa LLVM.ConstantInt && 0 <= convert(Int64, k) < w
+        return wrapped(v, (lo << convert(Int64, k), hi << convert(Int64, k)), LLVM.nsw(v))
+    end
+    # a shift that keeps the sign bit keeps the sign
+    return LLVM.nsw(v) && lo >= 0 ? (Int128(0), widthrange(v)[2]) : widthrange(v)
+end
+function valuerange(v::Union{LLVM.LShrInst,LLVM.AShrInst}, phis, depth)
+    (depth > 0 && narrow(v)) || return widthrange(v)
+    x, k = LLVM.operands(v)
+    lo, hi = valuerange(x, phis, depth - 1)
+    w = LLVM.width(LLVM.value_type(v))
+    if k isa LLVM.ConstantInt && 0 <= convert(Int64, k) < w
+        s = convert(Int64, k)
+        (v isa LLVM.AShrInst || lo >= 0) && return (lo >> s, hi >> s)
+        return s == 0 ? (lo, hi) : (Int128(0), ((Int128(1) << w) - 1) >> s)
+    end
+    v isa LLVM.AShrInst && return (min(lo, 0), max(hi, 0))
+    return lo >= 0 ? (Int128(0), hi) : widthrange(v)
+end
+function valuerange(v::Union{LLVM.AndInst,LLVM.OrInst,LLVM.XorInst}, phis, depth)
+    (depth > 0 && narrow(v)) || return widthrange(v)
+    (alo, ahi), (blo, bhi) = operandranges(v, phis, depth)
+    if v isa LLVM.AndInst
+        alo >= 0 && blo >= 0 && return (Int128(0), min(ahi, bhi))
+        alo >= 0 && return (Int128(0), ahi)
+        blo >= 0 && return (Int128(0), bhi)
+    elseif alo >= 0 && blo >= 0
+        return (v isa LLVM.OrInst ? max(alo, blo) : Int128(0), bitbound(max(ahi, bhi)))
+    end
+    return widthrange(v)
+end
+function valuerange(v::Union{LLVM.UDivInst,LLVM.SDivInst,LLVM.URemInst,LLVM.SRemInst}, phis, depth)
+    (depth > 0 && narrow(v)) || return widthrange(v)
+    (alo, ahi), (blo, bhi) = operandranges(v, phis, depth)
+    if v isa LLVM.UDivInst
+        return alo >= 0 ? (Int128(0), ahi) : widthrange(v)
+    elseif v isa LLVM.SDivInst
+        alo >= 0 && blo >= 0 && return (Int128(0), ahi)
+        m = max(abs(alo), abs(ahi))
+        return wrapped(v, (-m, m), false)
+    end
+    # A remainder is smaller than a divisor, which is not 0; a signed one has the
+    # dividend's sign, an unsigned one is at most the dividend.
+    b = max(abs(blo), abs(bhi), 1) - 1
+    if v isa LLVM.URemInst
+        alo >= 0 && blo >= 0 && return (Int128(0), min(ahi, b))
+        alo >= 0 && return (Int128(0), ahi)
+        blo >= 0 && return (Int128(0), b)
+        return widthrange(v)
+    end
+    return (alo >= 0 ? Int128(0) : max(alo, -b), ahi <= 0 ? Int128(0) : min(ahi, b))
+end
+function valuerange(v::LLVM.SelectInst, phis, depth)
+    (depth > 0 && narrow(v)) || return widthrange(v)
+    (alo, ahi), (blo, bhi) = (valuerange(o, phis, depth - 1) for o in LLVM.operands(v)[2:3])
+    return (min(alo, blo), max(ahi, bhi))
+end
+# `min` and `max`, as InstCombine writes a select between the operands of their comparison.
+function valuerange(v::LLVM.CallInst, phis, depth)
+    (depth > 0 && narrow(v)) || return widthrange(v)
+    f = LLVM.called_operand(v)
+    m = f isa LLVM.Function ? match(r"^llvm\.([su])(min|max)\.i\d+$", LLVM.name(f)) : nothing
+    m === nothing && return widthrange(v)
+    (alo, ahi), (blo, bhi) = (valuerange(o, phis, depth - 1) for o in LLVM.arguments(v))
+    if m[1] == "u" && !(alo >= 0 && blo >= 0)
+        # read unsigned, a negative operand is above every non-negative one
+        m[2] == "min" && alo >= 0 && return (Int128(0), ahi)
+        m[2] == "min" && blo >= 0 && return (Int128(0), bhi)
+        return widthrange(v)
+    end
+    return m[2] == "min" ? (min(alo, blo), min(ahi, bhi)) : (max(alo, blo), max(ahi, bhi))
+end
+function valuerange(v::LLVM.PHIInst, phis, depth)
+    narrow(v) || return widthrange(v)
+    v in phis && return (Int128(0), widthrange(v)[2])
+    depth > 0 || return widthrange(v)
+    push!(phis, v)
+    bounds = [valuerange(x, phis, depth - 1) for (x, _) in LLVM.incoming(v)]
+    pop!(phis)
+    lo, hi = minimum(first, bounds), maximum(last, bounds)
+    return lo >= 0 ? (lo, hi) : widthrange(v)
+end
 
 "Whether the pointer `v` was loaded from memory: an array's base, not an address LLVM computed."
 anchored(::LLVM.LoadInst) = true
@@ -5899,7 +6011,7 @@ Emit the first index of the PSB `gep`, `idx_id` elements of `element_ty` from th
 pointer `base_id`. Returns the result SPIR-V ID.
 
 For scalar element types (float / int / vector) this is an `OpPtrAccessChain` where
-its Element cannot be negative, which preserves the pointer's element type through
+its Element times the stride is within [0, 2^32 - 1], which preserves the pointer's element type through
 to the consuming `OpLoad`/`OpStore`. This matters for drivers that do their own
 SPIR-V→LLVM lowering and vectorization (notably Mesa's lavapipe): if the address is
 computed via `OpConvertPtrToU` / arithmetic / `OpConvertUToPtr`, NIR loses the load's
@@ -5934,20 +6046,24 @@ function emit_psb_ptr_arithmetic!(state::SPIRVEmitterState, gep::LLVM.GetElement
     type_mismatch = base_pointee !== nothing && base_pointee != element_ty
     is_scalar = !(element_ty isa LLVM.StructType) && !(element_ty isa LLVM.ArrayType)
     is_i64 = idx_llvm_ty isa LLVM.IntegerType && idx_llvm_ty.width == 64
-    # An `OpPtrAccessChain` Element is a signed count in SPIR-V, but NVIDIA steps it
-    # as an unsigned 32-bit one: on an RTX 3070 Laptop (driver 621.47) element
-    # 2^32 + 3 reads element 3 and a run-time element -1 loses the device; on an RTX
-    # 4000 Ada (driver 595) a constant -1 read 0. LLVM's indices are signed, and
-    # negative ones are routine: it splits the -1 of 1-based indexing off into
-    # whichever step comes last, a phi of two views' element addresses stepped by
-    # -1 (`flag ? a[i] : b[i]`), or the staged GEMM's `p = B + (g + 1)` elements,
-    # then a lane byte offset, then `p[64k - 1]`. So a step is an access chain only
-    # where its element cannot be negative: proven so (`nonnegative`), or measured
-    # from a pointer the kernel loaded, an array's base, which valid code does not
-    # address below, and used only to access memory or to step further (folded into
-    # one access chain from that base below). Any other step is address arithmetic,
-    # and still recorded, so a further step off it folds as before.
-    chain = PSBChain(base_id, idx_id, anchored(base_llvm), nonnegative(idx_llvm))
+    # An `OpPtrAccessChain` Element is a signed count in SPIR-V, but NVIDIA steps by
+    # it times the stride as an unsigned 32-bit byte offset: on an RTX 3070 Laptop
+    # (driver 621.47) element 2^32 + 3 read element 3, so did a run-time element
+    # 2^30 + 4 of a Float32 array (byte offset 2^32 + 16) where 2^29 + 4 read right,
+    # and a run-time element -1 loses the device; on an RTX 4000 Ada (driver
+    # 595) a constant -1 read 0. LLVM's indices are signed, and negative ones are
+    # routine: it splits the -1 of 1-based indexing off into whichever step comes
+    # last, a phi of two views' element addresses stepped by -1 (`flag ? a[i] :
+    # b[i]`), or the staged GEMM's `p = B + (g + 1)` elements, then a lane byte
+    # offset, then `p[64k - 1]`. And an array of more than 4 GiB is indexed past
+    # byte 2^32 - 1. So a step is an access chain only where its element times the
+    # stride is at most 2^32 - 1 (`valuerange`) and cannot be negative: proven so,
+    # or measured from a pointer the kernel loaded, an array's base, which valid code
+    # does not address below, and used only to access memory or to step further
+    # (folded into one access chain from that base below). Any other step is address
+    # arithmetic, and still recorded, so a further step off it folds as before.
+    chain = PSBChain(base_id, idx_id, anchored(base_llvm), valuerange(idx_llvm)...)
+    stride = UInt64(compute_type_size(element_ty, state.data_layout))
     if is_scalar && !type_mismatch
         ensure_array_stride_decoration!(state, result_ptr_ty, element_ty)
         # Chain-fold: when the base is itself a tracked PSB access chain, combine the
@@ -5962,9 +6078,10 @@ function emit_psb_ptr_arithmetic!(state::SPIRVEmitterState, gep::LLVM.GetElement
             i64_ty = map_type!(state.type_ctx, idx_llvm_ty)
             combined = fresh_id!(state.mod)
             encode_instruction!(state.mod.functions, Op.OpIAdd, i64_ty, combined, prior.index, idx_id)
-            chain = PSBChain(prior.root, combined, prior.anchored, prior.proven && chain.proven)
+            chain = PSBChain(prior.root, combined, prior.anchored,
+                             wrapped(idx_llvm, (prior.lo + chain.lo, prior.hi + chain.hi), false)...)
         end
-        if chain.proven || (chain.anchored && finaluses(gep))
+        if chain.hi * stride <= typemax(UInt32) && (chain.lo >= 0 || (chain.anchored && finaluses(gep)))
             result_id = fresh_id!(state.mod)
             # OpPtrAccessChain result_type result_id base element
             encode_instruction!(state.mod.functions, Op.OpPtrAccessChain,
@@ -5974,7 +6091,6 @@ function emit_psb_ptr_arithmetic!(state::SPIRVEmitterState, gep::LLVM.GetElement
         end
     end
 
-    stride = UInt64(compute_type_size(element_ty, state.data_layout))
     u64_spirv = emit_type_int!(state.mod, UInt32(64), UInt32(0))
 
     # OpConvertPtrToU: root → u64 (cached per block)
