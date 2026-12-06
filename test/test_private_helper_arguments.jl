@@ -146,9 +146,13 @@ end
         @test Lava.has_alloca_type_mismatch_at_callsites(mod.functions["relay"], mod)
     end
 end
-@testset "A helper indexing a Workgroup pointer links against its caller" begin
-    # Only the helper indexes, so only its object would carry the pointer's ArrayStride,
-    # and spirv-link refuses a declaration whose pointer type lacks the decoration.
+@testset "A helper stepping a Workgroup pointer is inlined into its caller" begin
+    # Stepped in the helper, the pointer was an `OpPtrAccessChain` there, which NVIDIA
+    # does not step reliably (`test/spirv/test_workgroup_pointer_steps.jl`), and the
+    # helper has no array index to fold the step into. Inlined, the step folds into
+    # the caller's index. `@relay` only passes the pointer to `@second`, so it goes
+    # too; `@first` only reads at the pointer and stays a function of its own, which
+    # links against its caller.
     LLVM.Context() do ctx
         mod = parse(
             LLVM.Module, """
@@ -159,16 +163,36 @@ end
               %v = load float, ptr addrspace(3) %q
               ret float %v
             }
+            define internal float @relay(ptr addrspace(3) nocapture readonly %p) noinline {
+            entry:
+              %v = call float @second(ptr addrspace(3) %p)
+              ret float %v
+            }
+            define internal float @first(ptr addrspace(3) nocapture readonly %p) noinline {
+            entry:
+              %v = load float, ptr addrspace(3) %p
+              ret float %v
+            }
             define void @main() {
             entry:
-              %first = getelementptr [64 x float], ptr addrspace(3) @shared, i64 0, i64 0
-              %v = call float @second(ptr addrspace(3) %first)
-              store float %v, ptr addrspace(3) %first
+              %element = getelementptr [64 x float], ptr addrspace(3) @shared, i64 0, i64 3
+              %a = call float @relay(ptr addrspace(3) %element)
+              %b = call float @first(ptr addrspace(3) %element)
+              %v = fadd float %a, %b
+              store float %v, ptr addrspace(3) %element
               ret void
             }
             """
         )
+        Lava.force_inline_all!(mod, mod.functions["main"])
+        @test !haskey(mod.functions, "second") || isempty(mod.functions["second"].blocks)
+        @test !haskey(mod.functions, "relay") || isempty(mod.functions["relay"].blocks)
+        @test !isempty(mod.functions["first"].blocks)
         bytes, _ = Lava.emit_spirv_from_llvm(mod, "main", (64, 1, 1); cache_functions = true)
         @test Lava.validate_spirv(bytes) === nothing
+        dis = Lava.disassemble_spirv(bytes)
+        @test !occursin("OpPtrAccessChain", dis)
+        # Element 3 of the caller's array, plus the helper's step of one.
+        @test occursin(r"OpIAdd %uint %uint_3 %uint_1", dis)
     end
 end

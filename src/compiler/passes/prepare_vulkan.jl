@@ -1390,8 +1390,8 @@ function fixup_negative_wg_constexprs!(mod::LLVM.Module)
         pointee_ty isa LLVM.ArrayType || continue
 
         # Only fix flat scalar/vector arrays (from flatten_nested_workgroup_arrays!).
-        # Struct element arrays handle negative CEs correctly via PtrAccessChain
-        # with proper ArrayStride on the struct pointer type.
+        # Struct element arrays keep their negative CEs: the emitter records one as
+        # an array-element origin that the GEPs off it fold into.
         elem_ty = pointee_ty.element_type
         (elem_ty isa LLVM.StructType || elem_ty isa LLVM.ArrayType) && continue
 

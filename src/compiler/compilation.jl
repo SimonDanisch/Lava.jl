@@ -1828,6 +1828,64 @@ function mark_pointer_mismatches!(mod::LLVM.Module, entry_fn::LLVM.Function)
 end
 
 """
+    steps_workgroup_parameter(fn, stepping) -> Bool
+
+Whether `fn` does pointer arithmetic on a Workgroup pointer it was passed: a GEP whose
+first index is not zero off the parameter or a pointer made from it, or such a pointer
+passed to a function in `stepping`. Logical pointers have no arithmetic, and a
+Workgroup `OpPtrAccessChain` is not stepped reliably (NVIDIA, see
+`emit_element_byte_step!`): the step can only fold into the index of the array the
+caller points into.
+"""
+function steps_workgroup_parameter(fn::LLVM.Function, stepping::Set{LLVM.Function})
+    derived = Set{LLVM.Value}(p for p in LLVM.parameters(fn)
+                              if p.value_type isa LLVM.PointerType && p.value_type.addrspace == 3)
+    isempty(derived) && return false
+    grown = true
+    while grown
+        grown = false
+        for bb in fn.blocks, inst in bb.instructions
+            inst in derived && continue
+            inst isa Union{LLVM.GetElementPtrInst,LLVM.PHIInst,LLVM.SelectInst,
+                           LLVM.BitCastInst,LLVM.AddrSpaceCastInst} || continue
+            any(in(derived), LLVM.operands(inst)) || continue
+            push!(derived, inst)
+            grown = true
+        end
+    end
+    for bb in fn.blocks, inst in bb.instructions
+        if inst isa LLVM.GetElementPtrInst && LLVM.operands(inst)[1] in derived
+            first = LLVM.operands(inst)[2]
+            first isa LLVM.ConstantInt && iszero(convert(Int64, first)) || return true
+        elseif inst isa LLVM.CallInst && inst.called_operand in stepping
+            any(in(derived), LLVM.arguments(inst)) && return true
+        end
+    end
+    return false
+end
+
+"Mark every helper that steps a Workgroup pointer parameter `alwaysinline`, and its callers that pass one."
+function mark_workgroup_parameter_steps!(mod::LLVM.Module, entry_fn::LLVM.Function)
+    stepping = Set{LLVM.Function}()
+    grown = true
+    while grown
+        grown = false
+        for fn in mod.functions
+            (fn === entry_fn || isempty(fn.blocks) || fn in stepping) && continue
+            steps_workgroup_parameter(fn, stepping) || continue
+            push!(stepping, fn)
+            grown = true
+        end
+    end
+    for fn in stepping
+        attrs = fn.function_attributes
+        delete!(attrs, LLVM.EnumAttribute("noinline"))
+        push!(attrs, LLVM.EnumAttribute("alwaysinline"))
+    end
+    return !isempty(stepping)
+end
+
+"""
 Debug knob: substrings of entry-function names that should be compiled
 with the `force_inline_all=true` escape hatch. When the entry_fn's name
 contains any of these substrings, all helpers get inlined into it,
@@ -1955,6 +2013,10 @@ function force_inline_all!(mod::LLVM.Module, entry_fn::LLVM.Function;
         # type-pun stays inside one OpFunction where Lava's PTM resolves it
         # context-locally.
         mark_pointer_mismatches!(mod, entry_fn)
+
+        # A helper that steps a Workgroup pointer it was passed has no array index
+        # to fold the step into; inlined, the step folds into its caller's.
+        mark_workgroup_parameter_steps!(mod, entry_fn)
     end
 
     # Force-inline functions whose ray-query state would otherwise cross a

@@ -64,7 +64,7 @@ mutable struct SPIRVEmitterState
     # Array element origin: when a value was produced by OpAccessChain indexing into an array,
     # maps LLVM inst → (alloca_base_spirv_id, static_path_indices, dyn_index_spirv_id, array_llvm_type)
     # The static_path contains the OpConstant IDs for struct field indices leading to the array.
-    # Used to fold chained GEPs like array[a][b] → array[a+b] in Function storage class.
+    # Used to fold chained GEPs like array[a][b] → array[a+b] in Function and Workgroup storage.
     array_element_origin::Dict{LLVM.Value, Tuple{UInt32, Vector{UInt32}, UInt32, LLVM.ArrayType}}
     # A pointer `emit_gep!` made to one component of a vector in a workgroup array:
     # LLVM inst → (array spirv_id, flat component index spirv_id, vector type). An
@@ -810,9 +810,11 @@ function function_parameter_type!(state::SPIRVEmitterState, param::LLVM.Argument
     ty = param.value_type
     ty isa LLVM.PointerType || return map_type!(state.type_ctx, ty)
     id = map_pointer_type_for_value!(state.type_ctx, param)
-    if get_pointer_storage_class(param) in (SC.PhysicalStorageBuffer, SC.Workgroup)
+    if get_pointer_storage_class(param) == SC.PhysicalStorageBuffer
         # ArrayStride is part of a pointer type's linkage identity. Both the
         # declaration and definition need it, even if only the callee indexes it.
+        # A Workgroup pointer is never stepped with `OpPtrAccessChain`, so none
+        # of its types carries one.
         pointee = @something get_pointee_type(state.type_ctx.ptm, param)
         ensure_array_stride_decoration!(state, id, pointee)
     end
@@ -1708,6 +1710,13 @@ function component_pointer!(state::SPIRVEmitterState, base_id::UInt32, index::UI
     flat = fresh_id!(state.mod)
     encode_instruction!(state.mod.functions, Op.OpIAdd, u32, flat, index,
                         emit_constant_u32!(state.mod, UInt32(step)))
+    return component_pointer!(state, base_id, flat, vec)
+end
+
+# Flat component `flat`: component `flat % width` of vector `flat ÷ width`.
+function component_pointer!(state::SPIRVEmitterState, base_id::UInt32, flat::UInt32,
+                            vec::LLVM.VectorType)
+    u32 = map_type!(state.type_ctx, LLVM.Int32Type())
     width = emit_constant_u32!(state.mod, UInt32(vec.length))
     vector_index, component = fresh_id!(state.mod), fresh_id!(state.mod)
     encode_instruction!(state.mod.functions, Op.OpUDiv, u32, vector_index, flat, width)
@@ -3896,15 +3905,18 @@ function gep_last_indexed_array(source_ty::LLVM.LLVMType, ops)
 end
 
 """
-A GEP on a Function-storage pointer that no access chain can express. Logical
+A GEP on a Function or Workgroup pointer that no access chain can express. Logical
 pointers have no arithmetic: a step off one is only representable as an index of
 the array it points into. Emitting the base pointer instead (what this replaced)
-silently read and wrote the wrong element.
+silently read and wrote the wrong element. Workgroup pointers could be stepped with
+`OpPtrAccessChain`, but NVIDIA steps one off an array element by the wrong stride
+(`emit_element_byte_step!`), so they are held to the same rule.
 """
-function function_ptr_offset_error(inst::LLVM.Value, what::AbstractString)
+function logical_ptr_offset_error(inst::LLVM.Value, what::AbstractString, sc::UInt32)
     loc = inst isa LLVM.Instruction ? extract_source_location(inst) : nothing
     where_ = loc === nothing ? "" : " at $(loc[1]):$(loc[2])"
-    error("Cannot lower $what in Function storage$where_: $inst. " *
+    storage = sc == SC.Workgroup ? "Workgroup" : "Function"
+    error("Cannot lower $what in $storage storage$where_: $inst. " *
           "Logical pointers have no arithmetic; the step must fold into an array index.")
 end
 
@@ -3916,7 +3928,7 @@ function emit_array_element_offset!(state, value, origin, source_ty, index, sc, 
     step_size = compute_type_size(source_ty, state.data_layout)
     whole = elem_size > 0 && step_size % elem_size == 0
     whole || is_zero_index(index) ||
-        function_ptr_offset_error(value, "a step of $step_size bytes on an element of $arr_type")
+        logical_ptr_offset_error(value, "a step of $step_size bytes on an element of $arr_type", sc)
 
     index_id = ensure_index_i32!(state, index)
     u32_ty = map_type!(state.type_ctx, LLVM.Int32Type())
@@ -4275,7 +4287,7 @@ function emit_gep!(state::SPIRVEmitterState, inst::LLVM.GetElementPtrInst)
                     # an array element has nowhere to go: dropping it read the
                     # base element in its place.
                     is_zero_index(ops[2]) ||
-                        function_ptr_offset_error(inst, "a step off a pointer to $(something(base_pointee, "an unknown type"))")
+                        logical_ptr_offset_error(inst, "a step off a pointer to $(something(base_pointee, "an unknown type"))", sc)
                     result_id = base_id
                 end
             elseif sc == SC.Private
@@ -4283,8 +4295,22 @@ function emit_gep!(state::SPIRVEmitterState, inst::LLVM.GetElementPtrInst)
                 # Use OpAccessChain with element index for Private array globals.
                 result_id = fresh_id!(state.mod)
                 encode_instruction!(state.mod.functions, Op.OpAccessChain, result_ptr_ty, result_id, base_id, idx)
+            elseif sc == SC.Workgroup
+                # Not an array element (those fold above). A step off a vector
+                # component folds into the flat component index; any other step has
+                # no access chain, and an OpPtrAccessChain is not stepped reliably
+                # (`emit_element_byte_step!`).
+                component = get(state.vector_component_origin, base_ptr, nothing)
+                if component !== nothing
+                    emit_component_step!(state, inst, component, ops[2],
+                                         compute_type_size(source_ty, state.data_layout), sc)
+                    return
+                end
+                is_zero_index(ops[2]) ||
+                    logical_ptr_offset_error(inst, "a step off a pointer to $(something(base_pointee, "an unknown type"))", sc)
+                result_id = base_id
             else
-                # Normal pointer arithmetic: OpPtrAccessChain (Workgroup, StorageBuffer)
+                # Normal pointer arithmetic: OpPtrAccessChain (StorageBuffer)
                 # Check for type mismatch: LLVM opaque pointers allow `gep %struct, ptr %uint_ptr, idx`
                 # but SPIR-V requires the result type to match the base pointer's pointee.
                 # When mismatched, scale the index by sizeof(source_ty)/sizeof(base_pointee)
@@ -4296,9 +4322,7 @@ function emit_gep!(state::SPIRVEmitterState, inst::LLVM.GetElementPtrInst)
                     base_size = compute_type_size(base_pointee_wg, state.data_layout)
                     if base_size > 0 && src_size >= base_size && src_size % base_size == 0
                         multiplier = src_size ÷ base_size
-                        base_pointee_spirv = sc == SC.Workgroup ?
-                            map_workgroup_type!(state.type_ctx, base_pointee_wg) :
-                            map_type!(state.type_ctx, base_pointee_wg)
+                        base_pointee_spirv = map_type!(state.type_ctx, base_pointee_wg)
                         actual_ptr_ty = map_pointer_type!(state.type_ctx, base_pointee_spirv, sc)
                         scaled_idx = if multiplier > 1
                             i32_ty = map_type!(state.type_ctx, LLVM.IntType(32))
@@ -4312,7 +4336,7 @@ function emit_gep!(state::SPIRVEmitterState, inst::LLVM.GetElementPtrInst)
                         end
                         result_id = fresh_id!(state.mod)
                         ensure_array_stride_decoration!(state, actual_ptr_ty, base_pointee_wg)
-                        encode_instruction!(state.mod.functions, UInt16(67), actual_ptr_ty, result_id, base_id, scaled_idx)
+                        encode_instruction!(state.mod.functions, Op.OpPtrAccessChain, actual_ptr_ty, result_id, base_id, scaled_idx)
                         # Track that result still points to base's type, not source_ty
                         set_pointee_type!(state.type_ctx.ptm, inst, base_pointee_wg; priority=5)
                         state.value_map[inst] = result_id
@@ -4322,7 +4346,7 @@ function emit_gep!(state::SPIRVEmitterState, inst::LLVM.GetElementPtrInst)
                 end
                 result_id = fresh_id!(state.mod)
                 ensure_array_stride_decoration!(state, result_ptr_ty, source_ty)
-                encode_instruction!(state.mod.functions, UInt16(67), result_ptr_ty, result_id, base_id, idx)
+                encode_instruction!(state.mod.functions, Op.OpPtrAccessChain, result_ptr_ty, result_id, base_id, idx)
             end
             state.value_map[inst] = result_id
             # Track pointee type for downstream store/load handlers
@@ -4471,8 +4495,9 @@ function emit_gep!(state::SPIRVEmitterState, inst::LLVM.GetElementPtrInst)
             # stepped from with `gep T, %p, k` (an unrolled `M[r, k]` reads the
             # column at `%i` that way). Logical pointers have no arithmetic, so
             # that step is folded into this chain's last index; recorded here so
-            # the single-index branch above can.
-            if sc == SC.Function || sc == SC.Private
+            # the single-index branch above can. Workgroup too: an
+            # `OpPtrAccessChain` there is not stepped reliably (`emit_element_byte_step!`).
+            if sc == SC.Function || sc == SC.Private || sc == SC.Workgroup
                 arr_ty = gep_last_indexed_array(source_ty, ops)
                 if arr_ty !== nothing
                     state.array_element_origin[inst] =
@@ -4550,12 +4575,13 @@ function emit_gep!(state::SPIRVEmitterState, inst::LLVM.GetElementPtrInst)
                     push!(state.mod.functions, result_id)
                     push!(state.mod.functions, elem_ptr_id)
                     append!(state.mod.functions, remaining_ids)
-                elseif sc == SC.Function
-                    # Function storage class: OpPtrAccessChain is NOT valid, and
-                    # the base is not an array element the step could be folded
-                    # into (the branch above). Returning the base pointer dropped
+                elseif sc == SC.Function || sc == SC.Workgroup
+                    # The base is not an array element the step could be folded
+                    # into (the branch above). Function storage has no
+                    # OpPtrAccessChain, and a Workgroup one is not stepped reliably
+                    # (`emit_element_byte_step!`). Returning the base pointer dropped
                     # the step and every index after it.
-                    function_ptr_offset_error(inst, "a step off a pointer to $(something(base_pointee, "an unknown type"))")
+                    logical_ptr_offset_error(inst, "a step off a pointer to $(something(base_pointee, "an unknown type"))", sc)
                 elseif sc == SC.Private
                     # Private storage class: OpPtrAccessChain is NOT valid.
                     # Use OpAccessChain with all indices for Private array globals.
@@ -4572,41 +4598,29 @@ function emit_gep!(state::SPIRVEmitterState, inst::LLVM.GetElementPtrInst)
                     push!(state.mod.functions, base_id)
                     append!(state.mod.functions, index_ids)
                 else
-                    # Workgroup/StorageBuffer: split into OpPtrAccessChain (element advance)
+                    # StorageBuffer: split into OpPtrAccessChain (element advance)
                     # + OpAccessChain (field drilling) to avoid ArrayStride conflicts.
                     # A single multi-index OpPtrAccessChain would apply the struct's
                     # ArrayStride to the field pointer type, which conflicts when that
                     # pointer type is also used for plain field access elsewhere.
                     first_idx_id = get_value_id!(state, ops[2])
-                    if length(ops) > 2
-                        # Has field indices: split into element advance + field access
-                        source_spirv = sc == SC.Workgroup ?
-                            map_workgroup_type!(state.type_ctx, source_ty) :
-                            map_type!(state.type_ctx, source_ty)
-                        source_ptr_ty = map_pointer_type!(state.type_ctx, source_spirv, sc)
-                        ensure_array_stride_decoration!(state, source_ptr_ty, source_ty)
-                        elem_id = fresh_id!(state.mod)
-                        encode_instruction!(state.mod.functions, UInt16(67),
-                            source_ptr_ty, elem_id, base_id, first_idx_id)
-                        # Now AccessChain into the struct with remaining indices
-                        remaining_ids = UInt32[]
-                        for i in 3:length(ops)
-                            push!(remaining_ids, ensure_index_i32!(state, ops[i]))
-                        end
-                        result_id = fresh_id!(state.mod)
-                        word_count = UInt32(4 + length(remaining_ids))
-                        push!(state.mod.functions, (word_count << 16) | UInt32(Op.OpAccessChain))
-                        push!(state.mod.functions, result_ptr_ty)
-                        push!(state.mod.functions, result_id)
-                        push!(state.mod.functions, elem_id)
-                        append!(state.mod.functions, remaining_ids)
-                    else
-                        # Single index: plain OpPtrAccessChain
-                        ensure_array_stride_decoration!(state, result_ptr_ty, source_ty)
-                        result_id = fresh_id!(state.mod)
-                        encode_instruction!(state.mod.functions, UInt16(67),
-                            result_ptr_ty, result_id, base_id, first_idx_id)
+                    source_ptr_ty = map_pointer_type!(state.type_ctx, map_type!(state.type_ctx, source_ty), sc)
+                    ensure_array_stride_decoration!(state, source_ptr_ty, source_ty)
+                    elem_id = fresh_id!(state.mod)
+                    encode_instruction!(state.mod.functions, Op.OpPtrAccessChain,
+                        source_ptr_ty, elem_id, base_id, first_idx_id)
+                    # Now AccessChain into the struct with remaining indices
+                    remaining_ids = UInt32[]
+                    for i in 3:length(ops)
+                        push!(remaining_ids, ensure_index_i32!(state, ops[i]))
                     end
+                    result_id = fresh_id!(state.mod)
+                    word_count = UInt32(4 + length(remaining_ids))
+                    push!(state.mod.functions, (word_count << 16) | UInt32(Op.OpAccessChain))
+                    push!(state.mod.functions, result_ptr_ty)
+                    push!(state.mod.functions, result_id)
+                    push!(state.mod.functions, elem_id)
+                    append!(state.mod.functions, remaining_ids)
                 end
                 state.value_map[inst] = result_id
                 set_pointee_type!(state.type_ctx.ptm, inst, result_pointee; priority=3)
@@ -4754,9 +4768,11 @@ function emit_workgroup_member_gep!(state, inst, base_id, offset, element, strid
 end
 
 """
-Converts `getelementptr i8, ptr %base, i64 %byte_offset` to an OpPtrAccessChain
-using the base pointer's actual element type: idx = byte_offset / sizeof(element).
-Also updates the PTM so downstream stores/loads see the correct pointee type.
+Converts `getelementptr i8, ptr %base, i64 %byte_offset` to an element access using
+the base pointer's actual element type: idx = byte_offset / sizeof(element). Logical
+(Function, Workgroup) pointers fold it into an access chain from the array they point
+into; physical ones add the bytes. Also updates the PTM so downstream stores/loads see
+the correct pointee type.
 """
 function emit_byte_offset_gep!(state::SPIRVEmitterState, inst::LLVM.GetElementPtrInst,
                                  @nospecialize(base_ptr::LLVM.Value), base_id::UInt32,
@@ -5446,7 +5462,7 @@ function emit_byte_offset_gep!(state::SPIRVEmitterState, inst::LLVM.GetElementPt
         end
     end
 
-    # For non-composite types: divide byte offset by type size for OpPtrAccessChain
+    # For non-composite types: divide byte offset by type size
     # For PSB pointers from SROA-decomposed BDA struct accesses, the base pointee
     # (from the first load) may differ from the actual field type at this byte offset.
     # Infer the correct type from GEP users.
@@ -5462,18 +5478,27 @@ function emit_byte_offset_gep!(state::SPIRVEmitterState, inst::LLVM.GetElementPt
         end
     end
 
+    # Function and Workgroup pointers are logical: a step folds into the index of
+    # the array (or vector) the base points into, or it has no access chain.
+    if sc == SC.Function || sc == SC.Workgroup
+        origin = get(state.array_element_origin, base_ptr, nothing)
+        origin === nothing || return emit_element_byte_step!(state, inst, base_id, origin, ops[2], sc)
+        component = get(state.vector_component_origin, base_ptr, nothing)
+        component === nothing || return emit_component_step!(state, inst, component, ops[2], 1, sc)
+        # An offset of zero is the base pointer (load/store handlers resolve the
+        # type); any other offset off a pointer that is not an element has no
+        # access chain, and dropping it read the base in its place.
+        is_zero_index(ops[2]) ||
+            logical_ptr_offset_error(inst, "a byte offset off a pointer to $base_pointee", sc)
+        state.value_map[inst] = base_id
+        set_pointee_type!(state.type_ctx.ptm, inst, base_pointee; priority=4)
+        return
+    end
+
     elem_size = compute_type_size(effective_pointee, state.data_layout)
 
     pointee_spirv = map_type!(state.type_ctx, effective_pointee)
     result_ptr_ty = map_pointer_type!(state.type_ctx, pointee_spirv, sc)
-
-    if elem_size == 1
-        idx_id = byte_offset_id
-    else
-        size_id = emit_int_constant!(state, idx_ty, Int64(elem_size))
-        idx_id = fresh_id!(state.mod)
-        encode_instruction!(state.mod.functions, Op.OpSDiv, idx_spirv_ty, idx_id, byte_offset_id, size_id)
-    end
 
     # Emit element access
     if sc == SC.PhysicalStorageBuffer
@@ -5503,73 +5528,133 @@ function emit_byte_offset_gep!(state::SPIRVEmitterState, inst::LLVM.GetElementPt
                 state.psb_known_byte_offsets[inst] = const_bo
             end
         end
-    elseif sc == SC.Function || sc == SC.Private
-        # Function/Private storage class: OpPtrAccessChain is NOT valid (VUID-StandaloneSpirv-Base-07650).
-        if sc == SC.Private
-            result_id = fresh_id!(state.mod)
-            encode_instruction!(state.mod.functions, Op.OpAccessChain, result_ptr_ty, result_id, base_id, idx_id)
-        elseif haskey(state.array_element_origin, base_ptr)
-            # Chained byte-offset GEP on a Function-SC array element pointer:
-            # base was from OpAccessChain into an array, fold by adding the element index offset.
-            # E.g., gep i8, ptr (AccessChain array[a]), -4  →  AccessChain array[a + (-4/elemsize)]
-            arr_base_id, static_path, prev_idx_id, arr_type = state.array_element_origin[base_ptr]
-            if ops[2] isa LLVM.ConstantInt && convert(Int64, ops[2]) % elem_size != 0
-                # Inside the element the base points to (a vector's component, a
-                # struct's field): an access chain from the element, not a step.
-                off = convert(Int64, ops[2])
-                elty = arr_type.element_type
-                path, leaf = 0 < off < compute_type_size(elty, state.data_layout) ?
-                    member_path_at_offset(elty, Int(off), state.data_layout) : (nothing, nothing)
-                path === nothing &&
-                    function_ptr_offset_error(inst, "a byte offset into the middle of an element of $arr_type")
-                leaf_ptr_ty = map_pointer_type!(state.type_ctx, map_type!(state.type_ctx, leaf), sc)
-                idx_ids = UInt32[emit_int_constant!(state, LLVM.IntType(32), Int64(k)) for k in path]
-                result_id = fresh_id!(state.mod)
-                encode_instruction!(state.mod.functions, Op.OpAccessChain, leaf_ptr_ty, result_id, base_id, idx_ids...)
-                state.value_map[inst] = result_id
-                set_pointee_type!(state.type_ctx.ptm, inst, leaf; priority = 4)
-                return
-            end
-            # idx_id is already byte_offset / elem_size (computed above as SDiv)
-            # Convert idx_id to i32 for OpAccessChain
-            new_idx_i32 = if idx_ty isa LLVM.IntegerType && idx_ty.width > 32
-                u32_ty = map_type!(state.type_ctx, LLVM.IntType(32))
-                conv_id = fresh_id!(state.mod)
-                encode_instruction!(state.mod.functions, Op.OpUConvert, u32_ty, conv_id, idx_id)
-                conv_id
-            else
-                idx_id
-            end
-            u32_ty = map_type!(state.type_ctx, LLVM.IntType(32))
-            combined_idx = fresh_id!(state.mod)
-            encode_instruction!(state.mod.functions, Op.OpIAdd, u32_ty, combined_idx, prev_idx_id, new_idx_i32)
-            result_id = fresh_id!(state.mod)
-            all_indices = vcat(static_path, [combined_idx])
-            word_count = UInt32(4 + length(all_indices))
-            push!(state.mod.functions, (word_count << 16) | UInt32(Op.OpAccessChain))
-            push!(state.mod.functions, result_ptr_ty)
-            push!(state.mod.functions, result_id)
-            push!(state.mod.functions, arr_base_id)
-            append!(state.mod.functions, all_indices)
-            # Propagate origin for further chaining
-            state.array_element_origin[inst] = (arr_base_id, static_path, combined_idx, arr_type)
-        else
-            # Function: an offset of zero is the base pointer (load/store handlers
-            # resolve the type); any other offset off a non-element pointer has
-            # no access chain, and dropping it read the base in its place.
-            is_zero_index(ops[2]) ||
-                function_ptr_offset_error(inst, "a byte offset off a pointer to $base_pointee")
-            result_id = base_id
-        end
     else
-        ensure_array_stride_decoration!(state, result_ptr_ty, base_pointee)
+        idx_id = byte_offset_id
+        if elem_size != 1
+            size_id = emit_int_constant!(state, idx_ty, Int64(elem_size))
+            idx_id = fresh_id!(state.mod)
+            encode_instruction!(state.mod.functions, Op.OpSDiv, idx_spirv_ty, idx_id, byte_offset_id, size_id)
+        end
         result_id = fresh_id!(state.mod)
-        encode_instruction!(state.mod.functions, UInt16(67), result_ptr_ty, result_id, base_id, idx_id)
+        if sc == SC.Private
+            # OpPtrAccessChain is NOT valid in Private storage (VUID-StandaloneSpirv-Base-07650).
+            encode_instruction!(state.mod.functions, Op.OpAccessChain, result_ptr_ty, result_id, base_id, idx_id)
+        else
+            ensure_array_stride_decoration!(state, result_ptr_ty, base_pointee)
+            encode_instruction!(state.mod.functions, Op.OpPtrAccessChain, result_ptr_ty, result_id, base_id, idx_id)
+        end
     end
     state.value_map[inst] = result_id
 
     # Update PTM so downstream stores/loads see the correct type
     set_pointee_type!(state.type_ctx.ptm, inst, effective_pointee; priority=4)
+end
+
+"""
+    emit_element_byte_step!(state, inst, base_id, origin, offset, sc)
+
+A byte step off a pointer to an array element (`array_element_origin`), folded into
+the array index: one `OpAccessChain` from the array with index `previous + offset ÷
+size`. A constant offset inside the element is an access chain into it instead.
+
+Function pointers have no arithmetic. Workgroup pointers could be stepped with
+`OpPtrAccessChain`, and that validates, but NVIDIA (driver 512.36, RTX 3070 Laptop)
+stepped one off a `<4 x float>` element pointer by the 4-byte component rather than
+its 16-byte `ArrayStride`, so MantleBLAS's staged GEMM tiles got the wrong rows.
+"""
+function emit_element_byte_step!(state::SPIRVEmitterState, inst::LLVM.Value, base_id::UInt32,
+                                 origin, offset::LLVM.Value, sc::UInt32)
+    arr_base_id, static_path, prev_idx_id, arr_type = origin
+    elty = arr_type.element_type
+    elem_size = compute_type_size(elty, state.data_layout)
+    pointee(ty) = sc == SC.Workgroup ? map_workgroup_type!(state.type_ctx, ty) : map_type!(state.type_ctx, ty)
+    if offset isa LLVM.ConstantInt && convert(Int64, offset) % elem_size != 0
+        # Inside the element the base points to (a vector's component, a
+        # struct's field): an access chain from the element, not a step.
+        off = convert(Int64, offset)
+        path, leaf = 0 < off < elem_size ?
+            member_path_at_offset(elty, Int(off), state.data_layout) : (nothing, nothing)
+        path === nothing &&
+            logical_ptr_offset_error(inst, "a byte offset into the middle of an element of $arr_type", sc)
+        leaf_ptr_ty = map_pointer_type!(state.type_ctx, pointee(leaf), sc)
+        idx_ids = UInt32[emit_int_constant!(state, LLVM.IntType(32), Int64(k)) for k in path]
+        result_id = fresh_id!(state.mod)
+        encode_instruction!(state.mod.functions, Op.OpAccessChain, leaf_ptr_ty, result_id, base_id, idx_ids...)
+        state.value_map[inst] = result_id
+        set_pointee_type!(state.type_ctx.ptm, inst, leaf; priority = 4)
+        return
+    end
+    idx_ty = offset.value_type
+    step = get_value_id!(state, offset)
+    if elem_size != 1
+        quotient = fresh_id!(state.mod)
+        encode_instruction!(state.mod.functions, Op.OpSDiv, map_type!(state.type_ctx, idx_ty), quotient,
+                            step, emit_int_constant!(state, idx_ty, Int64(elem_size)))
+        step = quotient
+    end
+    u32_ty = map_type!(state.type_ctx, LLVM.Int32Type())
+    if idx_ty isa LLVM.IntegerType && idx_ty.width > 32
+        narrow = fresh_id!(state.mod)
+        encode_instruction!(state.mod.functions, Op.OpUConvert, u32_ty, narrow, step)
+        step = narrow
+    end
+    combined_idx = fresh_id!(state.mod)
+    encode_instruction!(state.mod.functions, Op.OpIAdd, u32_ty, combined_idx, prev_idx_id, step)
+    result_id = fresh_id!(state.mod)
+    encode_instruction!(state.mod.functions, Op.OpAccessChain, map_pointer_type!(state.type_ctx, pointee(elty), sc),
+                        result_id, arr_base_id, static_path..., combined_idx)
+    state.value_map[inst] = result_id
+    set_pointee_type!(state.type_ctx.ptm, inst, elty; priority=4)
+    # Propagate origin for further chaining
+    state.array_element_origin[inst] = (arr_base_id, static_path, combined_idx, arr_type)
+    return
+end
+
+"""
+    emit_component_step!(state, inst, origin, index, unit, sc)
+
+A step of `index * unit` bytes off a pointer to one component of a workgroup vector
+array (`vector_component_origin`), folded into the flat component index: an
+`OpAccessChain` to vector `flat ÷ width`, component `flat % width`, as `emit_gep!`
+made the base. Not an `OpPtrAccessChain`, for the reason `emit_element_byte_step!` gives.
+"""
+function emit_component_step!(state::SPIRVEmitterState, inst::LLVM.Value, origin,
+                              index::LLVM.Value, unit::Integer, sc::UInt32)
+    array_id, flat, vec = origin
+    comp = vec.element_type
+    comp_size = compute_type_size(comp, state.data_layout)
+    u32 = map_type!(state.type_ctx, LLVM.Int32Type())
+    step = if unit % comp_size == 0
+        # Whole components per unit: scale the index up.
+        scaled = ensure_index_i32!(state, index)
+        if unit != comp_size
+            product = fresh_id!(state.mod)
+            encode_instruction!(state.mod.functions, Op.OpIMul, u32, product, scaled,
+                                emit_constant_u32!(state.mod, UInt32(unit ÷ comp_size)))
+            scaled = product
+        end
+        scaled
+    elseif comp_size % unit == 0 && divisible(index, comp_size ÷ unit)
+        # Bytes (or narrower units) that provably add up to whole components.
+        idx_ty = index.value_type
+        quotient = fresh_id!(state.mod)
+        encode_instruction!(state.mod.functions, Op.OpSDiv, map_type!(state.type_ctx, idx_ty), quotient,
+                            get_value_id!(state, index), emit_int_constant!(state, idx_ty, Int64(comp_size ÷ unit)))
+        if idx_ty isa LLVM.IntegerType && idx_ty.width > 32
+            narrow = fresh_id!(state.mod)
+            encode_instruction!(state.mod.functions, Op.OpUConvert, u32, narrow, quotient)
+            quotient = narrow
+        end
+        quotient
+    else
+        logical_ptr_offset_error(inst, "a step of $unit-byte units off a $comp component of a $vec", sc)
+    end
+    combined = fresh_id!(state.mod)
+    encode_instruction!(state.mod.functions, Op.OpIAdd, u32, combined, flat, step)
+    state.value_map[inst] = component_pointer!(state, array_id, combined, vec)
+    set_pointee_type!(state.type_ctx.ptm, inst, comp; priority=5)
+    state.vector_component_origin[inst] = (array_id, combined, vec)
+    return
 end
 
 """
@@ -9423,7 +9508,8 @@ function emit_constant_expr!(state::SPIRVEmitterState, val::LLVM.ConstantExpr)
         #
         # IMPORTANT: When the first index is non-zero (e.g., -1 for Julia's 1-based
         # indexing trick), we can't just skip it. We must compute a flat element
-        # offset and use OpAccessChain[0] + OpPtrAccessChain.
+        # offset: an array-element origin in logical storage, OpAccessChain[0] +
+        # OpPtrAccessChain elsewhere.
         n_indices = length(ops) - 1
         first_idx = ops[2] isa LLVM.ConstantInt ? convert(Int64, ops[2]) : 0
 
@@ -9442,9 +9528,10 @@ function emit_constant_expr!(state::SPIRVEmitterState, val::LLVM.ConstantExpr)
             inner_idx = ops[3] isa LLVM.ConstantInt ? convert(Int64, ops[3]) : 0
             flat_offset = first_idx * array_len + inner_idx
 
-            # `OpPtrAccessChain` is not valid in `Private` or `Function`, and the
-            # pointer this expression names has nothing to point at anyway: the
-            # only way a non-zero first index reaches a constant table is Julia's
+            # `OpPtrAccessChain` is not valid in `Private` or `Function`, NVIDIA
+            # steps a `Workgroup` one by the wrong stride (`emit_element_byte_step!`),
+            # and the pointer this expression names has nothing to point at anyway:
+            # the only way a non-zero first index reaches a table is Julia's
             # 1-based fold, where LLVM writes `kern[i]` as a constant pointer one
             # element BEFORE the table plus the dynamic index —
             #
@@ -9455,8 +9542,12 @@ function emit_constant_expr!(state::SPIRVEmitterState, val::LLVM.ConstantExpr)
             # that consumes this folds the two into one `OpAccessChain @c (i-1)`,
             # which is the instruction that was wanted all along. The fold is the
             # same one chained array GEPs already use — see the
-            # `array_element_origin` branches in the GEP handler.
-            if sc == SC.Private || sc == SC.Function
+            # `array_element_origin` branches in the GEP handler. A workgroup
+            # expression that also selects a member of that outside element has
+            # no element to fold into.
+            if sc == SC.Private || sc == SC.Function || sc == SC.Workgroup
+                sc == SC.Workgroup && length(ops) > 3 &&
+                    logical_ptr_offset_error(val, "a constant pointer into an element outside $source_ty", sc)
                 offset_id = emit_constant_u32!(state.mod,
                                                reinterpret(UInt32, Int32(flat_offset)))
                 state.array_element_origin[val] = (base_id, UInt32[], offset_id, source_ty)
@@ -9467,14 +9558,8 @@ function emit_constant_expr!(state::SPIRVEmitterState, val::LLVM.ConstantExpr)
             # Get pointer to element 0
             zero_id = emit_constant_u32!(state.mod, UInt32(0))
 
-            # Map element type for Workgroup storage class
             elem_ty = source_ty.element_type
-            elem_spirv = if sc == SC.Workgroup
-                map_workgroup_type!(state.type_ctx, elem_ty)
-            else
-                map_type!(state.type_ctx, elem_ty)
-            end
-            elem_ptr_ty = map_pointer_type!(state.type_ctx, elem_spirv, sc)
+            elem_ptr_ty = map_pointer_type!(state.type_ctx, map_type!(state.type_ctx, elem_ty), sc)
 
             base_elem_id = fresh_id!(state.mod)
             encode_instruction!(state.mod.functions, Op.OpAccessChain,
@@ -9489,8 +9574,7 @@ function emit_constant_expr!(state::SPIRVEmitterState, val::LLVM.ConstantExpr)
             ensure_array_stride_decoration!(state, elem_ptr_ty, elem_ty)
 
             result_id = fresh_id!(state.mod)
-            # OpPtrAccessChain = opcode 67
-            encode_instruction!(state.mod.functions, UInt16(67),
+            encode_instruction!(state.mod.functions, Op.OpPtrAccessChain,
                                 elem_ptr_ty, result_id, base_elem_id, offset_id)
 
             # If there are additional indices beyond the second (ops[4:end]),
