@@ -208,8 +208,8 @@ end
 const SPIRV_OPT_ENABLED = Ref(true)  # enabled: cleans up StructurizeCFG's redundant phis
                                       # that RADV miscompiles for loops containing `continue`
 
-# Directory for the unconditional "last compiled kernel" debug dumps
-# (LLVM IR / SPIR-V / disasm).  Defaults to the OS temp dir — `/tmp` on Unix,
+# Directory for the debug files: a kernel that failed validation (LLVM IR / SPIR-V /
+# disasm) and the pass dumps the debug switches ask for.  Defaults to the OS temp dir — `/tmp` on Unix,
 # `%TEMP%` on Windows — so the writes are portable; hardcoded `/tmp/` crashed
 # on Windows where it doesn't exist.  Override with LAVA_DEBUG_DIR.
 lava_debug_dir() = get(ENV, "LAVA_DEBUG_DIR", tempdir())
@@ -504,8 +504,6 @@ function lava_compile_full(@nospecialize(f), @nospecialize(tt);
         spirv_bytes, source_map = emit_spirv_from_llvm(mod, wrapper_name, workgroup_size)
 
         # Validation
-        write(lava_debug_path("lava_last.spv"), spirv_bytes)
-        write(lava_debug_path("lava_last.ll"), post_pass_ir)
         dump_spirv_to_disk(spirv_bytes, post_pass_ir, wrapper_name; entry_name)
         if validate
             validate_spirv(spirv_bytes, post_pass_ir, source_map)
@@ -550,8 +548,6 @@ function lava_compile_gfx_full(@nospecialize(f), @nospecialize(tt);
 
         spirv_bytes, source_map = emit_spirv_from_llvm_gfx(mod, wrapper_name, stage; config=config)
 
-        write(lava_debug_path("lava_last.spv"), spirv_bytes)
-        write(lava_debug_path("lava_last.ll"), post_pass_ir)
         dump_spirv_to_disk(spirv_bytes, post_pass_ir, wrapper_name; entry_name)
         if validate
             validate_spirv(spirv_bytes, post_pass_ir, source_map)
@@ -896,12 +892,9 @@ function gfx_shader(mod::LLVM.Module, meta, job::GPUCompiler.CompilerJob; stage:
     end
 
     ir = string(mod)
-    write(lava_debug_path("lava_last_gfx_$(stage).ll"), ir)
 
     # Graphics-specific SPIR-V emission
     spirv_bytes, source_map = emit_spirv_from_llvm_gfx(mod, wrapper_name, stage; config, features)
-
-    write(lava_debug_path("lava_last_gfx_$(stage).spv"), spirv_bytes)
 
     if validate
         validate_spirv(spirv_bytes, ir, source_map)
@@ -2763,47 +2756,41 @@ end
 # ── Stage 3: SPIR-V Validation ──
 
 """
-Validate SPIR-V binary using spirv-val. On failure, writes debug artifacts
-to `lava_debug_path("lava_last.{spv,dis,ll}")` — the `.ll` only when the IR was
-captured — and throws with a focused error excerpt.
+Validate SPIR-V binary using spirv-val. On failure, keeps the binary, its
+disassembly and the LLVM IR (when it was captured) in `lava_debug_dir()` under a
+name of this call's own, and throws with a focused error excerpt naming them.
 """
 function validate_spirv(spirv_bytes::Vector{UInt8}, llvm_ir::String="",
                           source_map::Dict{UInt32, Tuple{String, Int}}=Dict{UInt32, Tuple{String, Int}}())
     spirv_val = SPIRV_Tools_jll.spirv_val()
     spirv_dis_cmd = SPIRV_Tools_jll.spirv_dis()
-    # A file of this call's own, not `lava_last.spv`: that is ONE path per
-    # machine, and parallel precompile workers all compile kernels. spirv-val
-    # read whatever another process had just written there, or the empty file
-    # its `write` truncated to — "Invalid instruction word count: 0" and a
-    # duplicate Id in DepthAnything's precompile, on NVIDIA and on RADV; 3 of 300
-    # validations of a valid kernel failed with a second process rewriting the
-    # path. The other direction is silent: an invalid kernel validated as the
-    # valid one next door.
-    spv_path = lava_debug_path("lava_last.spv")
-    # Keep the validated file on the dump's filesystem so publishing it needs
-    # only a rename. Force-moving across filesystems can remove the shared
-    # destination while another compiler thread is publishing its shader.
-    val_path = tempname(dirname(spv_path)) * ".spv"
-    write(val_path, spirv_bytes)
+    # A file of this call's own, and nothing written to a path two compiles share.
+    # `lava_last.spv` was ONE path per machine, and parallel precompile workers all
+    # compile kernels: spirv-val read whatever another process had just written
+    # there, or the empty file its `write` truncated to ("Invalid instruction word
+    # count: 0" in DepthAnything's precompile, 3 of 300 validations of a valid
+    # kernel). Validating a file of its own and then renaming it over
+    # `lava_last.spv` as the "last compiled kernel" still raced: on Windows a rename
+    # onto a file another thread is renaming onto fails, and Lava's own parallel
+    # compiles failed with it; elsewhere the "last" kernel was any of them.
+    stem = tempname(lava_debug_dir(); cleanup = false)
+    spv_path = stem * ".spv"
+    write(spv_path, spirv_bytes)
     record_subprocess!("write spirv for spirv-val", 0.0, length(spirv_bytes))
 
     # Validate — capture stderr via temp file (spirv-val writes errors to stderr)
     val_err_file = tempname()
     # `lava_run` (not `wait(p)`): the wait condition can be lost once a Vulkan
     # device is up. Fail open on timeout — Vulkan rejects invalid SPIR-V anyway.
-    p = lava_run(pipeline(`$spirv_val --target-env vulkan1.3 --scalar-block-layout $val_path`;
+    p = lava_run(pipeline(`$spirv_val --target-env vulkan1.3 --scalar-block-layout $spv_path`;
                           stderr=val_err_file, stdout=devnull); label="spirv-val")
-    # Kept afterwards as the "last compiled kernel" dump the other compile paths
-    # write too — moved there, never read back from there.
-    if !process_exited(p)
-        rm(val_err_file; force=true)
-        Base.Filesystem.rename(val_path, spv_path)
-        return nothing
-    end
+    # The binary of a validation that timed out stays: the spirv-val `lava_run` just
+    # killed may still hold it open, which on Windows stops `rm`.
+    process_exited(p) || return nothing
     val_errors = isfile(val_err_file) ? read(val_err_file, String) : ""
     rm(val_err_file; force=true)
     if p.exitcode == 0
-        Base.Filesystem.rename(val_path, spv_path)
+        rm(spv_path)
         return nothing
     end
 
@@ -2812,7 +2799,7 @@ function validate_spirv(spirv_bytes::Vector{UInt8}, llvm_ir::String="",
     # Disassemble and save (spawn + poll, not the deadlock-prone read(cmd))
     dis = try
         dis_out = tempname() * ".dis"
-        pd = lava_run(pipeline(`$spirv_dis_cmd --no-color $val_path`; stdout=dis_out); label="spirv-dis")
+        pd = lava_run(pipeline(`$spirv_dis_cmd --no-color $spv_path`; stdout=dis_out); label="spirv-dis")
         txt = (process_exited(pd) && pd.exitcode == 0 && isfile(dis_out)) ? read(dis_out, String) : ""
         rm(dis_out; force=true)
         txt
@@ -2824,15 +2811,13 @@ function validate_spirv(spirv_bytes::Vector{UInt8}, llvm_ir::String="",
         @warn "Lava: spirv-dis failed; diagnostic will omit the disassembly" exception = ex
         ""
     end
-    # The binary that FAILED, where the message says to look. Another process
-    # may overwrite it later; the message is built from this call's own copy.
-    Base.Filesystem.rename(val_path, spv_path)
-    dis_path = lava_debug_path("lava_last.dis")
-    ll_path = lava_debug_path("lava_last.ll")
+    # The binary that FAILED stays where the message says to look, beside its
+    # disassembly and IR.
+    dis_path = stem * ".dis"
+    ll_path = stem * ".ll"
     isempty(dis) || write(dis_path, dis)
     # The IR is only captured when kernels are being dumped, so it can be empty
-    # here; listing a `lava_last.ll` that was never written sent a reader to a
-    # file from some earlier compile, or to none.
+    # here; the message then says so rather than naming a file nobody wrote.
     isempty(llvm_ir) || write(ll_path, llvm_ir)
 
     io = IOBuffer()
