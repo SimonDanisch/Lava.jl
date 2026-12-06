@@ -46,18 +46,8 @@ alignment, which is the alignment every PSB access is emitted with
 (`psb_access_alignment`).
 """
 @inline load_invariant(ptr::Ptr{T}, i::Int) where {T <: InvariantLoadable} =
-    invariant_pointerref(ptr, i - 1, Val(Base.datatype_alignment(T)))
+    Shaders.invariant_pointerref(ptr, i - 1, Val(Base.datatype_alignment(T)))
 @inline load_invariant(ptr::Ptr, i::Int) = unsafe_load(ptr, i)
-
-# `LLVM.Interop._pointerref` with the metadata. On Julia 1.12 a `Ptr` reaches the body
-# as an opaque `ptr`, so no cast is needed.
-LLVM.Interop.@llvmgenerated builder function invariant_pointerref(ptr::Ptr{T}, i::Int,
-                                                                  ::Val{align})::T where {T,align}
-    eltyp = convert(LLVM.LLVMType, T)
-    ld = LLVM.load!(builder, eltyp, LLVM.inbounds_gep!(builder, eltyp, ptr, [i]); align)
-    ld.metadata[LLVM.MD_invariant_load] = LLVM.MDNode(LLVM.Metadata[])
-    ld
-end
 
 @lava_device_override @inline function Base.getindex(c::Const{T,0}) where T
     load_invariant(c.a.ptr, 1)
