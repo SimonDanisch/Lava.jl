@@ -2,6 +2,7 @@
 # Tests FragCoord, FrontFacing, multi-output, BDA args
 
 using Test
+import Shaders
 if !@isdefined(SPIRVTestUtils)
     include(joinpath(@__DIR__, "..", "spirv_test_utils.jl"))
 end
@@ -30,8 +31,8 @@ using GeometryBasics
 
     @testset "frag coord builtin" begin
         function frag_coord_test()
-            x = Lava.frag_coord_x()
-            y = Lava.frag_coord_y()
+            x = Shaders.frag_coord_x()
+            y = Shaders.frag_coord_y()
             Lava.gfx_output(0, Vec4f(x / 800.0f0, y / 600.0f0, 0.0f0, 1.0f0))
             return nothing
         end
@@ -83,6 +84,22 @@ using GeometryBasics
                                    stage=:fragment)
         check(d, "PhysicalStorageBuffer")
         check(d, "PushConstant")
+    end
+
+    # `(color = …, depth = z)` writes the FragDepth builtin, and a fragment stage that
+    # writes it must declare `DepthReplacing` or the depth it writes is undefined.
+    @testset "fragment depth" begin
+        frag_depth(z::Float32) =
+            (Lava.emit_fragment_output((color = Vec4f(1, 0, 0, 1), depth = z)); nothing)
+        d, _ = compile_and_disasm(frag_depth, Tuple{Float32}; stage=:fragment)
+        check_regex(d, "BuiltIn FragDepth")
+        check(d, "DepthReplacing")
+        check_regex(d, "Location 0")
+
+        plain() = (Lava.emit_fragment_output((color = Vec4f(1, 0, 0, 1),)); nothing)
+        d, _ = compile_and_disasm(plain, Tuple{}; stage=:fragment)
+        check_not(d, "FragDepth")
+        check_not(d, "DepthReplacing")
     end
 end
 

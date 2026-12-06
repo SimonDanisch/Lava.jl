@@ -1,4 +1,5 @@
 using Test, Lava
+import Shaders
 
 # `Op` and `Cap` in src/compiler/spirv/module.jl are HAND-MAINTAINED tables. A
 # wrong constant there does not fail loudly: it produces a module the driver
@@ -76,9 +77,9 @@ end
         # would silently read out of bounds rather than fail to compile. The
         # shader declares Undefined, Constant and ClampToEdge layouts.
         modes = Set(get(consts, m, typemax(UInt32)) for m in layoutmodes)
-        @test Lava.TENSOR_CLAMP_UNDEFINED in modes
-        @test Lava.TENSOR_CLAMP_CONSTANT in modes
-        @test Lava.TENSOR_CLAMP_TO_EDGE in modes
+        @test Shaders.TENSOR_CLAMP_UNDEFINED in modes
+        @test Shaders.TENSOR_CLAMP_CONSTANT in modes
+        @test Shaders.TENSOR_CLAMP_TO_EDGE in modes
         rm(out; force = true)
     end
 end

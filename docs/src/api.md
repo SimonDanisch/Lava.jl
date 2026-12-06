@@ -1,7 +1,7 @@
 # API reference
 
-Exported names are reachable after `using Lava`. The device vocabulary has its own
-[reference page](vocabulary_api.md).
+Exported names are reachable after `using Lava`. The device vocabulary is the
+`Shaders` package's; see [the device vocabulary](vocabulary.md).
 
 ## Compiling
 

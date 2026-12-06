@@ -6,9 +6,9 @@
 # kernels written against it compile on all of them — that is the whole point,
 # and it is why these names, not Lava's own, are what Lava uses internally.
 #
-# The device vocabulary KI does not have yet (cooperative matrices, tensors,
-# graphics and mesh stages, `DeviceCaps`) is in `src/vocabulary/`, generic
-# functions every backend overlays; `matrix_shapes` below is its backend hook.
+# The device vocabulary KI does not have (cooperative matrices, tensors, graphics
+# and mesh stages, `DeviceCaps`) is the `Shaders` package's: generic functions
+# every backend overlays.
 #
 # ── Conventions this file reconciles ────────────────────────────────────────
 #
@@ -168,7 +168,7 @@ end
     """, "entry"), Int32, Tuple{UInt32, UInt32}, a, b)
 push!(KNOWN_INTRINSICS, "_lava_sdot4x8")
 
-@lava_device_override @inline dot4x8(a::UInt32, b::UInt32) = lava_sdot4x8(a, b)
+@lava_device_override @inline Shaders.dot4x8(a::UInt32, b::UInt32) = lava_sdot4x8(a, b)
 
 # ── Barriers ────────────────────────────────────────────────────────────────
 #

@@ -54,7 +54,7 @@ end
 # Each distinct (op, T, M, N, Use) needs its own LLVM declaration, so the stubs
 # are generated on demand from the type parameters rather than enumerated.
 
-@generated function coopmat_load(::Type{CoopMatrix{T,M,N,U,SC}}, ptr::Ptr{S},
+@lava_device_override @generated function Shaders.coopmat_load(::Type{CoopMatrix{T,M,N,U,SC}}, ptr::Ptr{S},
                                  offset::Integer, stride::Integer,
                                  ::Val{RM} = Val(false)) where {T,M,N,U,SC,S,RM}
     fname = coopmat_intrinsic_name("load", T, M, N, U, SC; rowmajor = RM)
@@ -147,7 +147,7 @@ coopmat_sharedok(::Type{S}, ::Type{T}) where {S,T} =
 coopmat_sharedop(op, ::Type{S}, ::Type{T}) where {S,T} =
     S === T ? op : coopmat_uvec4(S, T) ? op * "u4" : op * string(coopmat_vecwidth(S, T))
 
-@generated function coopmat_load(::Type{CoopMatrix{T,M,N,U,SC}},
+@lava_device_override @generated function Shaders.coopmat_load(::Type{CoopMatrix{T,M,N,U,SC}},
                                  ptr::Core.LLVMPtr{S,3},
                                  offset::Integer, stride::Integer,
                                  ::Val{RM} = Val(false)) where {T,M,N,U,SC,S,RM}
@@ -176,11 +176,13 @@ coopmat_sharedop(op, ::Type{S}, ::Type{T}) where {S,T} =
     end
 end
 
-@generated function coopmat_store(ptr::Core.LLVMPtr{S,3}, offset::Integer,
+@lava_device_override @generated function Shaders.coopmat_store(ptr::Core.LLVMPtr{S,3}, offset::Integer,
                                   stride::Integer,
                                   m::CoopMatrix{T,M,N,U,SC},
                                   ::Val{RM} = Val(false)) where {S,T,M,N,U,SC,RM}
-    fname = coopmat_intrinsic_name("storew", T, M, N, U, SC; rowmajor = RM)
+    coopmat_sharedok(S, T) ||
+        throw(ArgumentError("coopmat_store: shared element $S cannot store matrix elements of $T"))
+    fname = coopmat_intrinsic_name(coopmat_sharedop("storew", S, T), T, M, N, U, SC; rowmajor = RM)
     ir = """
         declare void @$fname(ptr addrspace(3), i32, i32, i32) #0
         define void @entry(ptr addrspace(3) %p, i32 %o, i32 %s, i32 %h) #0 {
@@ -197,7 +199,7 @@ end
     end
 end
 
-@generated function coopmat_store(ptr::Ptr{S}, offset::Integer, stride::Integer,
+@lava_device_override @generated function Shaders.coopmat_store(ptr::Ptr{S}, offset::Integer, stride::Integer,
                                   m::CoopMatrix{T,M,N,U,SC},
                                   ::Val{RM} = Val(false)) where {S,T,M,N,U,SC,RM}
     fname = coopmat_intrinsic_name("store", T, M, N, U, SC; rowmajor = RM)
@@ -217,19 +219,17 @@ end
     end
 end
 
-"""
-    coopmat_convert(::Type{CoopMatrix{T,M,N,U,S}}, m) -> CoopMatrix
-
-Convert a cooperative matrix's component type, and optionally its **use**.
-
-The use may differ from the source's: an fp32 `Accumulator` becoming an fp16
-`MatrixA` is what feeds the second product of a flash-attention kernel, and
-`flash_attn_cm2.comp` does exactly that twice (`Qf16` and `P_A`). The emitter
-picks the instruction — `OpFConvert` when the uses agree, and
-`OpCooperativeMatrixConvertNV` when they do not, since `OpFConvert` is only legal
-between matrix types agreeing on scope, rows, columns AND use.
-"""
-@generated function coopmat_convert(::Type{CoopMatrix{T,M,N,U,SC}},
+#     coopmat_convert(::Type{CoopMatrix{T,M,N,U,S}}, m) -> CoopMatrix
+#
+# Convert a cooperative matrix's component type, and optionally its **use**.
+#
+# The use may differ from the source's: an fp32 `Accumulator` becoming an fp16
+# `MatrixA` is what feeds the second product of a flash-attention kernel, and
+# `flash_attn_cm2.comp` does exactly that twice (`Qf16` and `P_A`). The emitter
+# picks the instruction — `OpFConvert` when the uses agree, and
+# `OpCooperativeMatrixConvertNV` when they do not, since `OpFConvert` is only legal
+# between matrix types agreeing on scope, rows, columns AND use.
+@lava_device_override @generated function Shaders.coopmat_convert(::Type{CoopMatrix{T,M,N,U,SC}},
                                     m::CoopMatrix{S,M,N,V,SC}) where {T,S,M,N,U,V,SC}
     fname = coopmat_intrinsic_name("convert", T, M, N, U, SC)
     ir = """
@@ -246,25 +246,23 @@ between matrix types agreeing on scope, rows, columns AND use.
     end
 end
 
-"""
-    coopmat_undef(::Type{CoopMatrix{T,M,N,U,SC}}) -> CoopMatrix
-
-An **uninitialised** matrix (`OpUndef`), for a destination whose prior contents
-cannot be observed.
-
-[`tensor_load`](@ref) takes its destination as an argument because glslang emits
-an `OpLoad` of the target, and under a CONSTANT clamp mode the out-of-range
-elements come from the layout's clamp value rather than from that target — so
-nothing about the destination is readable afterwards. Passing
-[`coopmat_zero`](@ref) there is a real value the allocator must hold until the
-load overwrites it; GLSL declares `coopmat mat_a;` and assigns nothing.
-
-**Only where the clamp mode makes the destination unobservable.** With
-`TENSOR_CLAMP_UNDEFINED` an out-of-range element keeps whatever was in the
-destination, and `OpUndef` there is genuine garbage in the output rather than
-the zero the caller expected.
-"""
-@generated function coopmat_undef(::Type{CoopMatrix{T,M,N,U,SC}}) where {T,M,N,U,SC}
+#     coopmat_undef(::Type{CoopMatrix{T,M,N,U,SC}}) -> CoopMatrix
+#
+# An **uninitialised** matrix (`OpUndef`), for a destination whose prior contents
+# cannot be observed.
+#
+# [`tensor_load`](@ref) takes its destination as an argument because glslang emits
+# an `OpLoad` of the target, and under a CONSTANT clamp mode the out-of-range
+# elements come from the layout's clamp value rather than from that target — so
+# nothing about the destination is readable afterwards. Passing
+# [`coopmat_zero`](@ref) there is a real value the allocator must hold until the
+# load overwrites it; GLSL declares `coopmat mat_a;` and assigns nothing.
+#
+# **Only where the clamp mode makes the destination unobservable.** With
+# `TENSOR_CLAMP_UNDEFINED` an out-of-range element keeps whatever was in the
+# destination, and `OpUndef` there is genuine garbage in the output rather than
+# the zero the caller expected.
+@lava_device_override @generated function Shaders.coopmat_undef(::Type{CoopMatrix{T,M,N,U,SC}}) where {T,M,N,U,SC}
     fname = coopmat_intrinsic_name("undef", T, M, N, U, SC)
     ir = """
         declare i32 @$fname() #0
@@ -280,7 +278,7 @@ the zero the caller expected.
     end
 end
 
-@generated function coopmat_zero(::Type{CoopMatrix{T,M,N,U,SC}}) where {T,M,N,U,SC}
+@lava_device_override @generated function Shaders.coopmat_zero(::Type{CoopMatrix{T,M,N,U,SC}}) where {T,M,N,U,SC}
     fname = coopmat_intrinsic_name("zero", T, M, N, U, SC)
     ir = """
         declare i32 @$fname() #0
@@ -300,7 +298,7 @@ end
 # All three share one `S`, so a subgroup-scope operand cannot reach a
 # workgroup-scope product: that is a method error here rather than a module the
 # driver rejects.
-@generated function coopmat_muladd(a::CoopMatrix{TA,M,K,MatrixA,S},
+@lava_device_override @generated function Shaders.coopmat_muladd(a::CoopMatrix{TA,M,K,MatrixA,S},
                                    b::CoopMatrix{TB,K,N,MatrixB,S},
                                    c::CoopMatrix{TC,M,N,Accumulator,S}) where {TA,TB,TC,M,N,K,S}
     fname = coopmat_intrinsic_name("muladd", TC, M, N, Accumulator, S)
@@ -319,18 +317,16 @@ end
     end
 end
 
-"""
-    coopmat_length(::Type{CoopMatrix{T,M,N,U,S}}) -> Int32
-
-Components of the matrix **this invocation** holds — `OpCooperativeMatrixLengthKHR`.
-
-A cooperative matrix is distributed across the subgroup and the split is the
-implementation's business, so this is a runtime query even though the type is
-static. It is what makes an elementwise epilogue expressible at all: a GEMM that
-wants `gelu` on its accumulator has to reach the components, and the only portable
-way to say "all of mine" is to walk `0:length-1`.
-"""
-@generated function coopmat_length(::Type{CoopMatrix{T,M,N,U,SC}}) where {T,M,N,U,SC}
+#     coopmat_length(::Type{CoopMatrix{T,M,N,U,S}}) -> Int32
+#
+# Components of the matrix **this invocation** holds — `OpCooperativeMatrixLengthKHR`.
+#
+# A cooperative matrix is distributed across the subgroup and the split is the
+# implementation's business, so this is a runtime query even though the type is
+# static. It is what makes an elementwise epilogue expressible at all: a GEMM that
+# wants `gelu` on its accumulator has to reach the components, and the only portable
+# way to say "all of mine" is to walk `0:length-1`.
+@lava_device_override @generated function Shaders.coopmat_length(::Type{CoopMatrix{T,M,N,U,SC}}) where {T,M,N,U,SC}
     fname = coopmat_intrinsic_name("length", T, M, N, U, SC)
     ir = """
         declare i32 @$fname() #0
@@ -345,17 +341,15 @@ way to say "all of mine" is to walk `0:length-1`.
     end
 end
 
-"""
-    coopmat_getcomp(m, i) -> T
-
-Component `i` (**0-based**) of this invocation's share of `m`.
-
-SPIR-V has no extract-from-cooperative-matrix instruction. The access is
-`OpAccessChain` into a `Function`-storage variable of the matrix type, which is
-what GLSL's `mat[i]` lowers to as well; the emitter keeps one such variable per
-matrix type and writes `m` into it before reading. See `coopmat.jl`.
-"""
-@generated function coopmat_getcomp(m::CoopMatrix{T,M,N,U,SC}, i::Int32) where {T,M,N,U,SC}
+#     coopmat_getcomp(m, i) -> T
+#
+# Component `i` (**0-based**) of this invocation's share of `m`.
+#
+# SPIR-V has no extract-from-cooperative-matrix instruction. The access is
+# `OpAccessChain` into a `Function`-storage variable of the matrix type, which is
+# what GLSL's `mat[i]` lowers to as well; the emitter keeps one such variable per
+# matrix type and writes `m` into it before reading. See `coopmat.jl`.
+@lava_device_override @generated function Shaders.coopmat_getcomp(m::CoopMatrix{T,M,N,U,SC}, i::Int32) where {T,M,N,U,SC}
     fname = coopmat_intrinsic_name("getcomp", T, M, N, U, SC)
     irty = COOPMAT_IR_TYPE[T]
     ir = """
@@ -371,16 +365,14 @@ matrix type and writes `m` into it before reading. See `coopmat.jl`.
     end
 end
 
-"""
-    coopmat_setcomp(m, i, v) -> AcceleratedMatrix
-
-`m` with component `i` (**0-based**) of this invocation's share replaced by `v`.
-
-Functional, because a cooperative matrix is an SSA value in SPIR-V and in the IR
-alike: the emitter stores `m` into its `Function` variable, writes the component
-through an `OpAccessChain`, and loads the whole matrix back as the result.
-"""
-@generated function coopmat_setcomp(m::CoopMatrix{T,M,N,U,SC}, i::Int32,
+#     coopmat_setcomp(m, i, v) -> AcceleratedMatrix
+#
+# `m` with component `i` (**0-based**) of this invocation's share replaced by `v`.
+#
+# Functional, because a cooperative matrix is an SSA value in SPIR-V and in the IR
+# alike: the emitter stores `m` into its `Function` variable, writes the component
+# through an `OpAccessChain`, and loads the whole matrix back as the result.
+@lava_device_override @generated function Shaders.coopmat_setcomp(m::CoopMatrix{T,M,N,U,SC}, i::Int32,
                                     v::T) where {T,M,N,U,SC}
     fname = coopmat_intrinsic_name("setcomp", T, M, N, U, SC)
     irty = COOPMAT_IR_TYPE[T]
@@ -399,23 +391,21 @@ through an `OpAccessChain`, and loads the whole matrix back as the result.
     end
 end
 
-"""
-    coopmat_mul(a, b) -> AcceleratedMatrix
-
-Component-wise product of two cooperative matrices of the same type — plain
-`OpFMul`, which SPV_KHR_cooperative_matrix defines to act component-wise.
-
-This is the cheap way to apply a per-row factor to an accumulator, and unlike
-`coopmat_getcomp`/`coopmat_setcomp` or `coopmat_perelement` it never asks for a
-component: both operands stay wherever the implementation keeps them and the
-result is one instruction. Build the factor matrix with a **stride-0** load, so
-every column reads the same vector — see `AcceleratedMatrix`'s shared-memory
-constructor.
-
-Portable: this is the KHR extension, not `VK_NV_cooperative_matrix2`, so it is
-also what AMD's RDNA3 WMMA path gets.
-"""
-@generated function coopmat_mul(a::CoopMatrix{T,M,N,U,SC},
+#     coopmat_mul(a, b) -> AcceleratedMatrix
+#
+# Component-wise product of two cooperative matrices of the same type — plain
+# `OpFMul`, which SPV_KHR_cooperative_matrix defines to act component-wise.
+#
+# This is the cheap way to apply a per-row factor to an accumulator, and unlike
+# `coopmat_getcomp`/`coopmat_setcomp` or `coopmat_perelement` it never asks for a
+# component: both operands stay wherever the implementation keeps them and the
+# result is one instruction. Build the factor matrix with a **stride-0** load, so
+# every column reads the same vector — see `AcceleratedMatrix`'s shared-memory
+# constructor.
+#
+# Portable: this is the KHR extension, not `VK_NV_cooperative_matrix2`, so it is
+# also what AMD's RDNA3 WMMA path gets.
+@lava_device_override @generated function Shaders.coopmat_mul(a::CoopMatrix{T,M,N,U,SC},
                                 b::CoopMatrix{T,M,N,U,SC}) where {T,M,N,U,SC}
     fname = coopmat_intrinsic_name("mul", T, M, N, U, SC)
     ir = """
@@ -432,21 +422,42 @@ also what AMD's RDNA3 WMMA path gets.
     end
 end
 
-"""
-    coopmat_add(a, b) -> CoopMatrix
+#     coopmat_mul(a, b::T) -> CoopMatrix
+#
+# Every component of a floating-point cooperative matrix times the scalar `b`:
+# `OpMatrixTimesScalar`, which `SPV_KHR_cooperative_matrix` allows on a cooperative
+# matrix, so the matrix is never materialized for component indexing.
+@lava_device_override @generated function Shaders.coopmat_mul(
+        a::CoopMatrix{T,M,N,U,SC}, b::T) where {T<:Union{Float16,Float32,Float64},M,N,U,SC}
+    fname = coopmat_intrinsic_name("scale", T, M, N, U, SC)
+    scalar = COOPMAT_IR_TYPE[T]
+    ir = """
+        declare i32 @$fname(i32, $scalar) #0
+        define i32 @entry(i32 %a, $scalar %b) #0 {
+            %r = call i32 @$fname(i32 %a, $scalar %b)
+            ret i32 %r
+        }
+        attributes #0 = { alwaysinline convergent }
+    """
+    quote
+        h = Base.llvmcall(($ir, "entry"), Int32, Tuple{Int32,$T}, a.handle, b)
+        CoopMatrix{$T,$M,$N,$U,$SC}(h)
+    end
+end
 
-Component-wise sum — plain `OpFAdd`, which `SPV_KHR_cooperative_matrix` defines
-to act component-wise exactly as `OpFMul` does.
-
-The reason it exists: a GEMM's accumulator can be started from `bias + residual`
-rather than from zero, which makes a transformer's residual add the tensor
-cores' own accumulate instead of a separate pass over `M x N`. The two operands
-are both accumulator loads — the bias at **stride 0** so every column reads the
-same vector, the residual at its real leading dimension. See `accinit`.
-
-Same portability as `coopmat_mul`: KHR, not `VK_NV_cooperative_matrix2`.
-"""
-@generated function coopmat_add(a::CoopMatrix{T,M,N,U,SC},
+#     coopmat_add(a, b) -> CoopMatrix
+#
+# Component-wise sum — plain `OpFAdd`, which `SPV_KHR_cooperative_matrix` defines
+# to act component-wise exactly as `OpFMul` does.
+#
+# The reason it exists: a GEMM's accumulator can be started from `bias + residual`
+# rather than from zero, which makes a transformer's residual add the tensor
+# cores' own accumulate instead of a separate pass over `M x N`. The two operands
+# are both accumulator loads — the bias at **stride 0** so every column reads the
+# same vector, the residual at its real leading dimension. See `accinit`.
+#
+# Same portability as `coopmat_mul`: KHR, not `VK_NV_cooperative_matrix2`.
+@lava_device_override @generated function Shaders.coopmat_add(a::CoopMatrix{T,M,N,U,SC},
                                 b::CoopMatrix{T,M,N,U,SC}) where {T,M,N,U,SC}
     fname = coopmat_intrinsic_name("add", T, M, N, U, SC)
     ir = """
@@ -677,7 +688,7 @@ right type. One kernel may use both forms; they are different LLVM symbols.
     end
 end
 
-# The reduce mask, `CoopMatReduce`, is KernelInterface's. `Row` and `Column` are
+# The reduce mask, `CoopMatReduce`, is the vocabulary's. `Row` and `Column` are
 # bits, so `RowAndColumn` is their union — which `flash_attn_cm2.comp` uses as
 # `gl_CooperativeMatrixReduceRowAndColumnNV`, and which is how `Column = 2` is known
 # without the extension spec to hand.
@@ -768,9 +779,9 @@ end
 # shape outside its limits. `coopmat_shape(ctx, T, M, N, K)` is the host-side
 # query for deciding whether to take this path at all.
 
-# KernelInterface's per-element and reduce operations, lowered — overlays, for the
+# The vocabulary's per-element and reduce operations, lowered — overlays, for the
 # reason the tensor operations in `tensor_intrinsics.jl` are.
-@lava_device_override @inline coopmat_perelement(f::F, m::CoopMatrix, extras::Vararg{Any,N}) where {F,N} =
+@lava_device_override @inline Shaders.coopmat_perelement(f::F, m::CoopMatrix, extras::Vararg{Any,N}) where {F,N} =
     lava_coopmat_perelement(f, m, extras...)
-@lava_device_override @inline coopmat_reduce(f::F, ::Type{D}, m::CoopMatrix, mask::Val) where {F,D<:CoopMatrix} =
+@lava_device_override @inline Shaders.coopmat_reduce(f::F, ::Type{D}, m::CoopMatrix, mask::Val) where {F,D<:CoopMatrix} =
     lava_coopmat_reduce(f, D, m, mask)

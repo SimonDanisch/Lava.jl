@@ -1,6 +1,6 @@
 # Tessellation stage configuration. `Topology` and `GeometryConfig` are the
-# vocabulary's (`vocabulary/topology.jl`, `vocabulary/graphics.jl`); blend, cull,
-# depth and render-target state are the runtime's.
+# vocabulary's (`Shaders`); blend, cull, depth and render-target state are the
+# runtime's.
 
 """How a tessellation evaluation stage spaces the generated vertices along an edge."""
 abstract type TessSpacing end

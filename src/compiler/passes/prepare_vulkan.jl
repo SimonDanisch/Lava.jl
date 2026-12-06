@@ -1389,7 +1389,7 @@ function fixup_negative_wg_constexprs!(mod::LLVM.Module)
         pointee_ty = gv.global_value_type
         pointee_ty isa LLVM.ArrayType || continue
 
-        # Only fix flat scalar arrays (from flatten_nested_workgroup_arrays!).
+        # Only fix flat scalar/vector arrays (from flatten_nested_workgroup_arrays!).
         # Struct element arrays handle negative CEs correctly via PtrAccessChain
         # with proper ArrayStride on the struct pointer type.
         elem_ty = pointee_ty.element_type
@@ -1423,7 +1423,7 @@ function fixup_negative_wg_constexprs!(mod::LLVM.Module)
                 val = convert(Int64, idx)
                 elem_size = Int64(LLVM.storage_size(dl, cur_ty))
                 byte_offset += val * elem_size
-                if cur_ty isa LLVM.ArrayType
+                if cur_ty isa Union{LLVM.ArrayType,LLVM.VectorType}
                     cur_ty = cur_ty.element_type
                 end
             end
@@ -1442,8 +1442,21 @@ function fixup_negative_wg_constexprs!(mod::LLVM.Module)
                     LLVM.@dispose builder=LLVM.IRBuilder() begin
                         LLVM.position!(builder, insertion_point(inst))
                         zero = LLVM.ConstantInt(T_i64, 0)
-                        scalar_ty = pointee_ty.element_type
+                        # Keep offsets in scalar components when the allocation holds vectors.
+                        # Dividing a half-sized GEP stride by sizeof(<4 x half>)
+                        # previously made its dynamic index zero.
+                        scalar_ty = elem_ty isa LLVM.VectorType ? elem_ty.element_type : elem_ty
                         scalar_size = Int64(LLVM.storage_size(dl, scalar_ty))
+                        component_gep = elem_ty isa LLVM.VectorType
+                        gep_leaf = gep_src_ty
+                        while gep_leaf isa Union{LLVM.ArrayType,LLVM.VectorType}
+                            gep_leaf = gep_leaf.element_type
+                        end
+                        if Int64(LLVM.storage_size(dl, gep_leaf)) % scalar_size != 0 || byte_offset % scalar_size != 0
+                            scalar_ty = LLVM.Int8Type()
+                            scalar_size = 1
+                            component_gep = true
+                        end
 
                         # Compute total byte offset: CE offset + GEP dynamic offset
                         # Then convert to flat scalar index
@@ -1471,12 +1484,12 @@ function fixup_negative_wg_constexprs!(mod::LLVM.Module)
                                 if idx.value_type != T_i64
                                     idx = LLVM.sext!(builder, idx, T_i64, "wg_negce_idx64")
                                 end
-                                stride = total_scalar_count(gep_cur)
+                                stride = Int64(LLVM.storage_size(dl, gep_cur)) ÷ scalar_size
                                 if stride != 1
                                     idx = LLVM.mul!(builder, idx, LLVM.ConstantInt(T_i64, stride), "wg_negce_s")
                                 end
                                 flat_idx = LLVM.add!(builder, flat_idx, idx, "wg_negce_acc")
-                                if gep_cur isa LLVM.ArrayType
+                                if gep_cur isa Union{LLVM.ArrayType,LLVM.VectorType}
                                     gep_cur = gep_cur.element_type
                                 end
                             end
@@ -1484,8 +1497,9 @@ function fixup_negative_wg_constexprs!(mod::LLVM.Module)
                             continue
                         end
 
-                        new_gep = LLVM.gep!(builder, pointee_ty, gv,
-                                           LLVM.Value[zero, flat_idx], "wg_negce_gep")
+                        new_gep = component_gep ?
+                            LLVM.gep!(builder, scalar_ty, gv, LLVM.Value[flat_idx], "wg_negce_gep") :
+                            LLVM.gep!(builder, pointee_ty, gv, LLVM.Value[zero, flat_idx], "wg_negce_gep")
                         LLVM.replace_uses!(inst, new_gep)
                     end
                     LLVM.erase!(inst)

@@ -41,7 +41,8 @@ const COOPMAT_SCOPE_SUBGROUP  = UInt32(3)
 # driver bounds-checks the load itself and substitutes a constant out of range,
 # which is what makes an unpadded extent legal — i.e. what would retire
 # `gemm_padn`, the `GEMM_BLOCK` pad on M and `padtile`/`crsextent` on K.
-# KernelInterface's, so a kernel names them without naming this compiler.
+# The constants are the vocabulary's (`Shaders`), so a kernel names them without
+# naming this compiler.
 
 """
     parse_coopmat_name(fn_name) -> (op, T, M, N, use, rowmajor, scope) | nothing
@@ -726,15 +727,22 @@ function emit_coopmat_call!(state::SPIRVEmitterState, inst::LLVM.CallInst,
         state.value_map[inst] = id
         state.coopmat_value_types[inst] = mat_ty
 
-    elseif op == "store" || op == "storew"
+    elseif op == "store" || startswith(op, "storew")
         comp_ty = coopmat_component_type!(state, dtype)
-        ptr_id, stride_arg, obj_arg = op == "storew" ?
-            (coopmat_workgroup_pointer!(state, args[1], args[2], comp_ty), args[3], args[4]) :
+        pointee = if op == "store" || op == "storew"
+            comp_ty
+        elseif op == "storewu4"
+            emit_type_vector!(mod, emit_type_int!(mod, UInt32(32), UInt32(0)), UInt32(4))
+        else
+            emit_type_vector!(mod, comp_ty, UInt32(parse(Int, op[7:end])))
+        end
+        ptr_id, stride_arg, obj_arg = op != "store" ?
+            (coopmat_workgroup_pointer!(state, args[1], args[2], pointee), args[3], args[4]) :
             (coopmat_base_pointer!(state, args[1], comp_ty), args[2], args[3])
         stride_id = get_value_id!(state, stride_arg)
         obj_id = get_value_id!(state, obj_arg)
         layout_id = emit_constant_u32!(mod, layout)
-        if op == "storew"
+        if op != "store"
             encode_instruction!(mod.functions, Op.OpCooperativeMatrixStoreKHR,
                                 ptr_id, obj_id, layout_id, stride_id,
                                 MemOp.NonPrivatePointer)
@@ -866,6 +874,13 @@ function emit_coopmat_call!(state::SPIRVEmitterState, inst::LLVM.CallInst,
         # further `setcomp` on the result needs no store of its own. This is
         # what turns an N-component update from N spills into one.
         state.coopmat_var_contents[var_id] = id
+
+    elseif op == "scale"
+        id = fresh_id!(mod)
+        encode_instruction!(mod.functions, Op.OpMatrixTimesScalar, mat_ty, id,
+                            get_value_id!(state, args[1]), get_value_id!(state, args[2]))
+        state.value_map[inst] = id
+        state.coopmat_value_types[inst] = mat_ty
 
     elseif op == "mul" || op == "add"
         # `OpFMul` and `OpFAdd` on two cooperative matrices of the same type are

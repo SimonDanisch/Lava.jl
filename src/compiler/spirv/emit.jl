@@ -1856,6 +1856,25 @@ function emit_load!(state::SPIRVEmitterState, inst::LLVM.LoadInst)
                     # Must load as i64 first, then OpConvertUToPtr.
                     load_as_int_then_convert_to_ptr = true
                     spirv_load_ty = emit_type_int!(state.mod, UInt32(64), UInt32(0))
+                elseif pointee_ty isa LLVM.VectorType && eff_load_ty isa LLVM.VectorType &&
+                       eff_load_ty != pointee_ty && !needs_ptr_bitcast &&
+                       scalar_bit_width(pointee_ty.element_type) !== nothing &&
+                       scalar_bit_width(eff_load_ty.element_type) !== nothing &&
+                       pointee_ty.length * scalar_bit_width(pointee_ty.element_type) ==
+                       eff_load_ty.length * scalar_bit_width(eff_load_ty.element_type)
+                    # LLVM folds a vector bitcast into its load (for example four
+                    # shared halves loaded as two UInt32s). Logical storage keeps
+                    # its declared element type: load that, then bitcast the value.
+                    actual = fresh_id!(state.mod)
+                    encode_instruction!(state.mod.functions, Op.OpLoad,
+                        map_type!(state.type_ctx, pointee_ty), actual, ptr_id,
+                        MemOp.Aligned | nonprivate(sc), get_alignment_for_type(pointee_ty))
+                    converted = fresh_id!(state.mod)
+                    encode_instruction!(state.mod.functions, Op.OpBitcast,
+                        map_type!(state.type_ctx, eff_load_ty), converted, actual)
+                    finish_reconciled_load!(state, inst, converted, actual_load_ty,
+                                            load_ty, result_ty, needs_bitcast)
+                    return
                 elseif eff_load_ty isa LLVM.PointerType && pointee_ty isa LLVM.ArrayType &&
                        pointee_ty.element_type isa LLVM.IntegerType &&
                        pointee_ty.element_type.width == 64
@@ -3921,6 +3940,25 @@ function emit_gep!(state::SPIRVEmitterState, inst::LLVM.GetElementPtrInst)
         # dispatch, Xid 109 and a lost device for a 1-based `Vec4f` gather; the
         # RTX 4000 Ada (595.99) happened to wrap it to the intended -16 bytes.
         base_pointee = get_pointee_type(state.type_ctx.ptm, base_ptr)
+        # A scalar view of a shared vector array keeps the vector storage. A
+        # logical pointer cannot be bitcast to a flat scalar pointer: index both
+        # the vector and its component instead.
+        if sc == SC.Workgroup && base_pointee isa LLVM.ArrayType &&
+           base_pointee.element_type isa LLVM.VectorType &&
+           base_pointee.element_type.element_type == source_ty
+            width = emit_constant_u32!(state.mod, UInt32(base_pointee.element_type.length))
+            index = ensure_index_i32!(state, ops[2])
+            u32 = map_type!(state.type_ctx, LLVM.Int32Type())
+            vector_index, component = fresh_id!(state.mod), fresh_id!(state.mod)
+            encode_instruction!(state.mod.functions, Op.OpUDiv, u32, vector_index, index, width)
+            encode_instruction!(state.mod.functions, Op.OpUMod, u32, component, index, width)
+            result = fresh_id!(state.mod)
+            encode_instruction!(state.mod.functions, Op.OpAccessChain, result_ptr_ty,
+                                result, base_id, vector_index, component)
+            state.value_map[inst] = result
+            set_pointee_type!(state.type_ctx.ptm, inst, source_ty; priority=5)
+            return
+        end
         if sc != SC.PhysicalStorageBuffer && base_pointee isa LLVM.ArrayType &&
            (base_pointee.element_type == source_ty ||
             compute_type_size(base_pointee.element_type, state.data_layout) == compute_type_size(source_ty, state.data_layout))
@@ -7120,12 +7158,13 @@ the emitter itself created, so it needs no bookkeeping beyond what
 is_coopmat_type_id(state::SPIRVEmitterState, id::UInt32) =
     any(==(id), values(state.coopmat_type_ids))
 
-"""Whether `id` names an `OpTypeTensorLayoutNV`. Same role as
-`is_coopmat_type_id`: a layout is an opaque handle carried as an `i32`, so a phi
+"""Whether `id` names a tensor layout or view. Same role as
+`is_coopmat_type_id`: both are opaque handles carried as an `i32`, so a phi
 edge where it is dead can arrive as a plain `i32 0` and needs the same
-`OpConstantNull` substitution."""
-is_tensor_layout_type_id(state::SPIRVEmitterState, id::UInt32) =
-    any(==(id), values(state.tensor_layout_type_ids))
+`OpUndef` substitution."""
+is_tensor_handle_type_id(state::SPIRVEmitterState, id::UInt32) =
+    any(==(id), values(state.tensor_layout_type_ids)) ||
+    any(==(id), values(state.tensor_view_type_ids))
 
 """
 Give every phi in a CYCLE the handle type its cycle carries.
@@ -7254,9 +7293,9 @@ function resolve_deferred_phis!(state::SPIRVEmitterState)
                 else
                     emit_constant_null!(state.type_ctx.mod, type_id)
                 end
-            elseif val isa LLVM.Constant && is_tensor_layout_type_id(state, type_id) &&
+            elseif val isa LLVM.Constant && is_tensor_handle_type_id(state, type_id) &&
                    get(state.tensor_value_types, val, nothing) !== type_id
-                # Exactly the cooperative-matrix case below, for tensor layouts:
+                # Exactly the cooperative-matrix case below, for tensor handles:
                 # `cond ? sliceA : sliceB` inside a kernel whose body sits under
                 # the ndrange guard gives the phi an `i32 0` on the guard edge.
                 #
@@ -7667,6 +7706,8 @@ function emit_call!(state::SPIRVEmitterState, inst::LLVM.CallInst)
             return emit_gfx_set_position!(state, inst)
         elseif fn_name == "_lava_gfx_set_point_size"
             return emit_gfx_set_point_size!(state, inst)
+        elseif fn_name == "_lava_gfx_set_frag_depth"
+            return emit_gfx_set_frag_depth!(state, inst)
         elseif fn_name == "_lava_gfx_output_vec4" || fn_name == "_lava_gfx_output_flat_vec4"
             return emit_gfx_output_vec4!(state, inst)
         elseif fn_name == "_lava_gfx_output_vec3" || fn_name == "_lava_gfx_output_flat_vec3"

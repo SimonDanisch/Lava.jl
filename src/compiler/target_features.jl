@@ -14,7 +14,7 @@
 # the runtime from the context it is compiling for. An emitter test with no
 # device passes `TargetFeatures()`, which is the module that is valid everywhere.
 #
-# NOT `DeviceCaps`. That is `KernelInterface`'s and is deliberately portable:
+# NOT `DeviceCaps`. That is the vocabulary's (`Shaders`) and is deliberately portable:
 # subgroups, workgroups, matrix shapes, things every GPU reports. These are
 # Vulkan extensions that gate SPIR-V emission, so they are Lava's.
 

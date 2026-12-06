@@ -7,31 +7,31 @@
 #
 # ── Two kinds of name, and the line between them ─────────────────────────────
 #
-# **What a shader body writes** is KernelInterface's: `vertex_index`,
+# **What a shader body writes** is the device vocabulary's (`Shaders`): `vertex_index`,
 # `instance_index`, the `frag_coord` family, `dFdx`/`dFdy`, `set_point_size!`,
-# `sample_texture_2d`, `emit_vertex!`/`end_primitive!`/`primitive_id_in`. Those
-# are DECLARED there — one name, from one place, for a shader that must run on
-# either backend — and every definition below is an `@lava_device_override` on
-# the declaration rather than a Lava function of the same name, so nothing needs
-# a `Mantle.f() = Lava.f()` bridge to reach them.
+# `set_frag_depth!`, `sample_texture_2d`, `emit_vertex!`/`end_primitive!`/
+# `primitive_id_in`. Those are DECLARED there (one name, from one place, for a
+# shader that must run on either backend) and every definition below is an
+# `@lava_device_override` on the declaration rather than a Lava function of the
+# same name, so nothing needs a `Mantle.f() = Lava.f()` bridge to reach them.
 #
 # **What the COMPILER lowers stage I/O through** is Lava's own and stays
 # unqualified: `set_position!`, `gfx_output`/`gfx_input` and their flat
 # variants, `geom_input*`, the tessellation levels, `front_facing`,
-# `invocation_id`. KernelInterface deliberately does not declare these — a
+# `invocation_id`. The vocabulary deliberately does not declare these — a
 # shader author never writes a location number, because a vertex stage RETURNS
 # `(position = …, varyings…)` and a fragment stage receives them by name. The
 # numbered form is what that declaration is COMPILED to, and `VertexWrapper` /
 # `FragmentWrapper` at the bottom of this file are the translation.
 #
-# So: a name a person types is KernelInterface's; a name only this compiler
-# types is Lava's.
+# So: a name a person types is the vocabulary's; a name only this compiler types
+# is Lava's.
 
 using GeometryBasics: Vec2f, Vec3f, Vec4f
 
 # ── Vertex Builtins ──
 
-@lava_device_override @inline function vertex_index()
+@lava_device_override @inline function Shaders.vertex_index()
     raw = Base.llvmcall(("""
         @__spirv_BuiltInVertexIndex = external addrspace(7) global i32
         define i32 @entry() #0 {
@@ -43,7 +43,7 @@ using GeometryBasics: Vec2f, Vec3f, Vec4f
     return Int32(raw) + Int32(1)
 end
 
-@lava_device_override @inline function instance_index()
+@lava_device_override @inline function Shaders.instance_index()
     raw = Base.llvmcall(("""
         @__spirv_BuiltInInstanceIndex = external addrspace(7) global i32
         define i32 @entry() #0 {
@@ -57,7 +57,7 @@ end
 
 # ── Fragment Builtins ──
 
-@lava_device_override @inline function frag_coord(dim::Integer=1)
+@lava_device_override @inline function Shaders.frag_coord(dim::Integer=1)
     Base.llvmcall(("""
         @__spirv_BuiltInFragCoord = external addrspace(7) global <4 x float>
         define float @entry(i32 %dim) #0 {
@@ -69,11 +69,11 @@ end
     """, "entry"), Float32, Tuple{UInt32}, UInt32(dim - 1))
 end
 
-@lava_device_override @inline frag_coord_x() = frag_coord(1)
-@lava_device_override @inline frag_coord_y() = frag_coord(2)
-@lava_device_override @inline frag_coord_z() = frag_coord(3)
-@lava_device_override @inline frag_coord_w() = frag_coord(4)
-@lava_device_override @inline frag_coord_xy() =
+@lava_device_override @inline Shaders.frag_coord_x() = frag_coord(1)
+@lava_device_override @inline Shaders.frag_coord_y() = frag_coord(2)
+@lava_device_override @inline Shaders.frag_coord_z() = frag_coord(3)
+@lava_device_override @inline Shaders.frag_coord_w() = frag_coord(4)
+@lava_device_override @inline Shaders.frag_coord_xy() =
     Vec2f(frag_coord(1), frag_coord(2))
 
 """
@@ -125,7 +125,7 @@ end
 # method, inferred to `Union{}`, and the stage did not compile.
 @inline set_position!(v::NTuple{4,Float32}) = set_position!(v[1], v[2], v[3], v[4])
 
-@lava_device_override @inline function set_point_size!(s::Float32)
+@lava_device_override @inline function Shaders.set_point_size!(s::Float32)
     Base.llvmcall(("""
         declare void @_lava_gfx_set_point_size(float) #0
         define void @entry(float %s) #0 {
@@ -134,6 +134,19 @@ end
         }
         attributes #0 = { alwaysinline }
     """, "entry"), Cvoid, Tuple{Float32}, s)
+end
+
+# The FragDepth output; `emit_fragment_output` calls it for `(color = …, depth = z)`,
+# and the emitter marks a stage that has it `DepthReplacing`.
+@lava_device_override @inline function Shaders.set_frag_depth!(z::Float32)
+    Base.llvmcall(("""
+        declare void @_lava_gfx_set_frag_depth(float) #0
+        define void @entry(float %z) #0 {
+            call void @_lava_gfx_set_frag_depth(float %z)
+            ret void
+        }
+        attributes #0 = { alwaysinline }
+    """, "entry"), Cvoid, Tuple{Float32}, z)
 end
 
 # ── User-Defined I/O (location-based) ──
@@ -376,11 +389,11 @@ Read the interpolated stage input of type `T` at `location`.
 )
 @inline gfx_input(::Type{Float32}, loc::Integer) = gfx_input_f32(UInt32(loc))
 
-@lava_device_override @inline discard() = gfx_discard()
+@lava_device_override @inline Shaders.discard() = gfx_discard()
 
 # ── Fragment Derivatives (dFdx, dFdy) ──
 
-@lava_device_override @inline function dFdx(v::Float32)
+@lava_device_override @inline function Shaders.dFdx(v::Float32)
     Base.llvmcall(("""
         declare float @_lava_gfx_dFdx_f32(float) #0
         define float @entry(float %v) #0 {
@@ -391,7 +404,7 @@ Read the interpolated stage input of type `T` at `location`.
     """, "entry"), Float32, Tuple{Float32}, v)
 end
 
-@lava_device_override @inline function dFdy(v::Float32)
+@lava_device_override @inline function Shaders.dFdy(v::Float32)
     Base.llvmcall(("""
         declare float @_lava_gfx_dFdy_f32(float) #0
         define float @entry(float %v) #0 {
@@ -402,14 +415,14 @@ end
     """, "entry"), Float32, Tuple{Float32}, v)
 end
 
-@lava_device_override @inline dFdx(v::Vec2f) =
+@lava_device_override @inline Shaders.dFdx(v::Vec2f) =
     Vec2f(dFdx(v[1]), dFdx(v[2]))
-@lava_device_override @inline dFdy(v::Vec2f) =
+@lava_device_override @inline Shaders.dFdy(v::Vec2f) =
     Vec2f(dFdy(v[1]), dFdy(v[2]))
 
 # ── Geometry Shader ──
 
-@lava_device_override @inline function emit_vertex!()
+@lava_device_override @inline function Shaders.emit_vertex!()
     Base.llvmcall(("""
         declare void @_lava_gfx_emit_vertex() #0
         define void @entry() #0 {
@@ -420,7 +433,7 @@ end
     """, "entry"), Cvoid, Tuple{})
 end
 
-@lava_device_override @inline function end_primitive!()
+@lava_device_override @inline function Shaders.end_primitive!()
     Base.llvmcall(("""
         declare void @_lava_gfx_end_primitive() #0
         define void @entry() #0 {
@@ -448,7 +461,7 @@ The invocation index of a geometry or tessellation control stage, from zero
     """, "entry"), UInt32, Tuple{})
 end
 
-@lava_device_override @inline function primitive_id_in()
+@lava_device_override @inline function Shaders.primitive_id_in()
     Base.llvmcall(("""
         @__spirv_BuiltInPrimitiveId = external addrspace(7) global i32
         define i32 @entry() #0 {
@@ -522,7 +535,7 @@ end
 
 # ── Texture Sampling ──
 
-@lava_device_override @inline function sample_texture_2d(binding::UInt32, u::Float32, v::Float32, component::UInt32)
+@lava_device_override @inline function Shaders.sample_texture_2d(binding::UInt32, u::Float32, v::Float32, component::UInt32)
     Base.llvmcall(("""
         declare float @_lava_gfx_sample_2d(i32, float, float, i32) #0
         define float @entry(i32 %binding, float %u, float %v, i32 %comp) #0 {
@@ -773,11 +786,18 @@ the pass, not a name the shader chooses.
         nothing
     end
 end
+# `(color = …, depth = z)`: the colours as any other return value gives them (one,
+# or a tuple of one per attachment), and with `depth` the fragment's own depth.
 @generated function emit_fragment_output(result::NT) where NT <: NamedTuple
-    if hasfield(NT, :color)
-        return :(gfx_output(0, result.color))
-    else
+    hasfield(NT, :color) ||
         error("Fragment NamedTuple must have a :color field, got fields: $(fieldnames(NT))")
+    issubset(fieldnames(NT), (:color, :depth)) ||
+        error("a fragment NamedTuple holds `color` and optionally `depth`, got $(fieldnames(NT))")
+    depth = hasfield(NT, :depth) ? :(set_frag_depth!(result.depth)) : nothing
+    return quote
+        $depth
+        emit_fragment_output(result.color)
+        nothing
     end
 end
 
@@ -944,7 +964,7 @@ end
 # `gfx_output_flat`), which is how the emitter learns to decorate the output
 # variable at all — so the lowering reads both parameters off the emitter type,
 # which is what `mesh.jl` says an emitter is for.
-@lava_device_override @generated function emit!(
+@lava_device_override @generated function Shaders.emit!(
         ::NativeEmitter{Out, Flats}, v::NamedTuple) where {Out, Flats}
     exprs = Expr[:(set_position!(v.position))]
     loc = 0
@@ -958,7 +978,7 @@ end
     return Expr(:block, exprs..., :(return nothing))
 end
 
-@lava_device_override endprimitive!(::NativeEmitter) =
+@lava_device_override Shaders.endprimitive!(::NativeEmitter) =
     (end_primitive!(); nothing)
 
 """
@@ -1029,7 +1049,7 @@ end
 
 # ── Mesh Shader ──
 #
-# These implement KernelInterface's mesh verbs for this backend. The `out`
+# These implement the vocabulary's mesh verbs for this backend. The `out`
 # handle is a `LavaMeshOut`, a zero-field marker: on Metal the output object is
 # a real pointer the stage is handed, while in SPIR-V the outputs are module
 # variables and there is nothing to pass. The parameter stays because the
@@ -1102,7 +1122,7 @@ function mesh_location(@nospecialize(Out::Type), name::Symbol)
     return UInt32(i - 1)
 end
 
-@lava_device_override @inline function set_mesh_outputs!(::LavaMeshOut,
+@lava_device_override @inline function Shaders.set_mesh_outputs!(::LavaMeshOut,
                                                                         nvertices::Integer,
                                                                         nprimitives::Integer)
     Base.llvmcall(("""
@@ -1119,9 +1139,9 @@ end
 # are the SAME builtins a compute kernel reads — `LocalInvocationId` and
 # `WorkgroupId` — rather than anything mesh-specific. One-based, like every
 # other index in this API.
-@lava_device_override @inline mesh_thread_index() =
+@lava_device_override @inline Shaders.mesh_thread_index() =
     Int32(lava_local_invocation_id(1)) + Int32(1)
-@lava_device_override @inline mesh_group_index() =
+@lava_device_override @inline Shaders.mesh_group_index() =
     Int32(lava_workgroup_id(1)) + Int32(1)
 
 @inline function mesh_set_position!(slot::Int32, x::Float32, y::Float32, z::Float32, w::Float32)
@@ -1154,7 +1174,7 @@ end
 # same frame from the same body. A stage that shares vertices between primitives
 # has no single primitive to attribute one to, and names the primitive with
 # `set_mesh_primitive_data!`.
-@lava_device_override @generated function set_mesh_vertex!(
+@lava_device_override @generated function Shaders.set_mesh_vertex!(
         ::LavaMeshOut{Out, Flats, T}, slot::Integer, v::NamedTuple) where {Out, Flats, T}
     hasfield(v, :position) ||
         error("a mesh vertex needs a `position`; got $(fieldnames(v))")
@@ -1182,7 +1202,7 @@ end
 # The portable spelling for a primitive's own values: `slot` names the primitive,
 # so nothing is inferred from vertex slots. Only `Flat` names belong here — a
 # smooth varying has one value per vertex and no primitive to give one to.
-@lava_device_override @generated function set_mesh_primitive_data!(
+@lava_device_override @generated function Shaders.set_mesh_primitive_data!(
         ::LavaMeshOut{Out, Flats, T}, slot::Integer, d::NamedTuple) where {Out, Flats, T}
     writes = Expr[]
     for name in fieldnames(d)
@@ -1199,7 +1219,7 @@ end
     end
 end
 
-@lava_device_override @inline function set_mesh_triangle!(::LavaMeshOut,
+@lava_device_override @inline function Shaders.set_mesh_triangle!(::LavaMeshOut,
                                                                          slot::Integer,
                                                                          i0::Integer, i1::Integer, i2::Integer)
     Base.llvmcall(("""
@@ -1213,7 +1233,7 @@ end
     Int32(slot) - Int32(1), Int32(i0) - Int32(1), Int32(i1) - Int32(1), Int32(i2) - Int32(1))
 end
 
-@lava_device_override @inline function set_mesh_line!(::LavaMeshOut,
+@lava_device_override @inline function Shaders.set_mesh_line!(::LavaMeshOut,
                                                                      slot::Integer,
                                                                      i0::Integer, i1::Integer)
     Base.llvmcall(("""
@@ -1227,7 +1247,7 @@ end
     Int32(slot) - Int32(1), Int32(i0) - Int32(1), Int32(i1) - Int32(1))
 end
 
-@lava_device_override @inline function set_mesh_point!(::LavaMeshOut,
+@lava_device_override @inline function Shaders.set_mesh_point!(::LavaMeshOut,
                                                                       slot::Integer, i0::Integer)
     Base.llvmcall(("""
         declare void @_lava_mesh_set_primitive1(i32, i32) #0
@@ -1379,6 +1399,7 @@ end
 push!(KNOWN_INTRINSICS, "_lava_gfx_discard")
 push!(KNOWN_INTRINSICS, "_lava_gfx_set_position")
 push!(KNOWN_INTRINSICS, "_lava_gfx_set_point_size")
+push!(KNOWN_INTRINSICS, "_lava_gfx_set_frag_depth")
 push!(KNOWN_INTRINSICS, "_lava_gfx_output_f32")
 push!(KNOWN_INTRINSICS, "_lava_gfx_output_vec4")
 push!(KNOWN_INTRINSICS, "_lava_gfx_output_vec3")

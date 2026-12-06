@@ -12,22 +12,17 @@ export CompilationResult, lava_compile, LavaGfxShader
 # PrecompileTools' macro, for packages that precompile kernels through Lava.
 export @setup_workload
 
-# Operand positions of a cooperative matrix, written directly when a tile is
-# instantiated. The matrix types themselves are re-exported by Mantle.
-export MatrixA, MatrixB, Accumulator
-
-# Stage configuration: topologies, geometry and tessellation settings.
-export Topology, TriangleList, TriangleStrip, LineList, LineStrip, PointList, PatchList
-export LineListAdjacency, LineStripAdjacency
-export GeometryConfig, TessConfig
+# Stage configuration: tessellation settings. Topologies and the geometry stage's
+# configuration are the device vocabulary's (`Shaders`).
+export TessConfig
 export TessSpacing, EqualSpacing, FractionalEvenSpacing, FractionalOddSpacing
 export TessWinding, WindingCW, WindingCCW
 export TessDomain, TessTriangles, TessQuads, TessIsolines
 
 # The stage lowering: interface variables by location, geometry-stage inputs,
 # tessellation levels and the stage wrappers. The builtins a shader author writes
-# (`vertex_index`, `frag_coord`, `discard`, ...) are the vocabulary's and are
-# exported by Mantle, so `using Mantle, Lava` binds each name once.
+# (`vertex_index`, `frag_coord`, `discard`, ...) are the vocabulary's (`Shaders`) and
+# are exported by Mantle.
 export front_facing
 export set_position!
 export gfx_output, gfx_input, gfx_output_flat, gfx_input_flat
@@ -42,10 +37,7 @@ using Base.ScopedValues: ScopedValue, with
 import PrecompileTools
 using PrecompileTools: @setup_workload
 
-# The device vocabulary: functions and types every backend implements by overlay.
-# Outside the gate below, so it loads on a machine without a Vulkan loader.
 import KernelInterface as KI
-include("vocabulary/vocabulary.jl")
 
 import Vulkan
 
@@ -64,6 +56,24 @@ using StaticArrays
 using GeometryBasics
 # The module binding itself: the device files add methods to `KernelInterface.<name>`.
 import KernelInterface
+# The device vocabulary: Lava lowers it to SPIR-V with overlays on `Shaders.<name>`
+# in its method table, and names its types and builtins unqualified below.
+import Shaders
+using Shaders: MatrixUse, MatrixA, MatrixB, Accumulator, MatrixScope, SubgroupScope,
+    WorkgroupScope, DeviceCaps, CoopMatrix, AcceleratedMatrix, CoopMatReduce,
+    coopmat_load, coopmat_store, coopmat_muladd, coopmat_mul, coopmat_add, coopmat_zero,
+    coopmat_undef, coopmat_convert, coopmat_length, coopmat_getcomp, coopmat_setcomp,
+    coopmat_perelement, coopmat_reduce,
+    TensorLayout, TensorView, TENSOR_CLAMP_UNDEFINED, TENSOR_CLAMP_CONSTANT, tensor_layout,
+    tensor_setdim, tensor_setstride, tensor_setclampvalue, tensor_clampbits, tensor_slice,
+    tensor_view, tensor_load, tensor_store,
+    Topology, TriangleList, TriangleStrip, LineList, LineStrip, PointList, PatchList,
+    LineListAdjacency, LineStripAdjacency, primitivevertices, GeometryConfig, MeshConfig,
+    vertex_index, VertexIndex, wantsvertexindex, instance_index, frag_coord, dFdx, dFdy,
+    sample_texture_2d, set_frag_depth!, emit_vertex!, end_primitive!, primitive_id_in,
+    NativeEmitter, MeshEmitter,
+    mesh_thread_index, mesh_group_index, Flat, isflat, unflat, flatnames, smoothnames,
+    valuetypes, nvertices, nprimitives
 
 include("graphics/types.jl")                # stage configuration types
 include("runtime/errors.jl")                # LavaCompilationError and its report

@@ -19,9 +19,9 @@
 # where the numbers come from.
 
 # `TensorLayout`, `TensorView`, the clamp modes and the operations themselves are
-# KernelInterface's (`KernelInterface/src/tensor.jl`): a kernel library names them
+# the vocabulary's (`Shaders`, `src/tensor.jl`): a kernel library names them
 # without naming this compiler. What follows is Lava's lowering of each, and the
-# overlays at the end of the file that make KernelInterface's functions reach it.
+# overlays at the end of the file that make the vocabulary's functions reach it.
 # A layout's storage here is the `Int32` handle the emitter maps to a result id.
 
 tensor_intrinsic_name(op::AbstractString, dim::Integer, clamp::UInt32) =
@@ -38,7 +38,7 @@ tensor_intrinsic_name(op::AbstractString, dim::Integer, clamp::UInt32) =
 
 `U` is a `MatrixUse` TYPE, not a number, so it goes through `COOPMAT_USE_SUFFIX`
 exactly as `coopmat_intrinsic_name` does — interpolating the type itself yields
-`Lava.Accumulator` and the emitter's `parse` then chokes on the `L`."""
+`Shaders.Accumulator` and the emitter's `parse` then chokes on the `S`."""
 tensor_load_name(dim::Integer, clamp::UInt32, ::Type{T}, M, N,
                  ::Type{U}, ::Type{S} = SubgroupScope) where {T,U<:MatrixUse,S<:MatrixScope} =
     "_lava_tensor_load_$(dim)_$(clamp)_$(COOPMAT_DTYPE_SUFFIX[T])_$(M)x$(N)_$(COOPMAT_USE_SUFFIX[U])" *
@@ -209,7 +209,7 @@ followed by all sizes. Read off glslang's output for
     end
 end
 
-# A `TensorView` (KernelInterface's) permutes a layout's dimensions at a load.
+# A `TensorView` (the vocabulary's) permutes a layout's dimensions at a load.
 #
 # Handle for an `OpTypeTensorViewNV` value. `PERM` is the dimension permutation as
 # a tuple; `(1, 0)` is the transpose.
@@ -401,27 +401,27 @@ differs, not just the argument list.
     end
 end
 
-# ── KernelInterface's operations, lowered ────────────────────────────────────
+# ── The vocabulary's operations, lowered ─────────────────────────────────────
 #
-# Overlays rather than methods: a plain method on KernelInterface's function has no
+# Overlays rather than methods: a plain method on the vocabulary's function has no
 # backend in its signature, so it would answer for every backend in the session.
-@lava_device_override @inline tensor_layout(d::Val, c::Val) = lava_tensor_layout(d, c)
-@lava_device_override @inline tensor_setdim(l::TensorLayout, dims::Tuple) =
+@lava_device_override @inline Shaders.tensor_layout(d::Val, c::Val) = lava_tensor_layout(d, c)
+@lava_device_override @inline Shaders.tensor_setdim(l::TensorLayout, dims::Tuple) =
     lava_tensor_setdim(l, dims)
-@lava_device_override @inline tensor_setstride(l::TensorLayout, strides::Tuple) =
+@lava_device_override @inline Shaders.tensor_setstride(l::TensorLayout, strides::Tuple) =
     lava_tensor_setstride(l, strides)
-@lava_device_override @inline tensor_setclampvalue(l::TensorLayout, value::Int32) =
+@lava_device_override @inline Shaders.tensor_setclampvalue(l::TensorLayout, value::Int32) =
     lava_tensor_setclampvalue(l, value)
-@lava_device_override @inline tensor_slice(l::TensorLayout, offsets::Tuple, sizes::Tuple) =
+@lava_device_override @inline Shaders.tensor_slice(l::TensorLayout, offsets::Tuple, sizes::Tuple) =
     lava_tensor_slice(l, offsets, sizes)
-@lava_device_override @inline tensor_view(d::Val, p::Val) = lava_tensor_view(d, p)
-@lava_device_override @inline tensor_load(a::CoopMatrix, addr::UInt64, l::TensorLayout) =
+@lava_device_override @inline Shaders.tensor_view(d::Val, p::Val) = lava_tensor_view(d, p)
+@lava_device_override @inline Shaders.tensor_load(a::CoopMatrix, addr::UInt64, l::TensorLayout) =
     lava_tensor_load(a, addr, l)
-@lava_device_override @inline tensor_load(a::CoopMatrix, addr::UInt64, l::TensorLayout,
+@lava_device_override @inline Shaders.tensor_load(a::CoopMatrix, addr::UInt64, l::TensorLayout,
                                           v::TensorView) =
     lava_tensor_load(a, addr, l, v)
-@lava_device_override @inline tensor_store(a::CoopMatrix, addr::UInt64, l::TensorLayout) =
+@lava_device_override @inline Shaders.tensor_store(a::CoopMatrix, addr::UInt64, l::TensorLayout) =
     lava_tensor_store(a, addr, l)
-@lava_device_override @inline tensor_store(a::CoopMatrix, addr::UInt64, l::TensorLayout,
+@lava_device_override @inline Shaders.tensor_store(a::CoopMatrix, addr::UInt64, l::TensorLayout,
                                            v::TensorView) =
     lava_tensor_store(a, addr, l, v)

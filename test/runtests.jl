@@ -21,9 +21,10 @@
 
 using Test
 using Lava
-# The portable shader vocabulary is KernelInterface's: the stage tests name
-# `Lava.vertex_index`, not `Lava.vertex_index`.
 import KernelInterface
+# The portable shader vocabulary is the `Shaders` package's: the stage tests name
+# `Shaders.vertex_index`, which Lava lowers.
+import Shaders
 
 # "No Vulkan driver" means no GPU, not no loader. `src/Lava.jl` builds the
 # compiler only under `@static if Vulkan.HAS_LOADER`, and macOS has no loader, so

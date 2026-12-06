@@ -18,7 +18,7 @@ KernelInterface's device API is implemented for Vulkan: `KI.get_global_id`,
 `GroupNonUniform` instructions. `KI.sub_group_reduce(+, x)` is one `OpGroupNonUniformIAdd`
 or `FAdd` for `Float32`, `Float64`, `Int32`, `UInt32`, `Int64` and `UInt64`; other
 operators and types use KernelInterface's shuffle-based reduction. A device's
-subgroup width is `Lava.caps(device).subgroup`.
+subgroup width is `Shaders.caps(device).subgroup`.
 
 ## Atomics
 
@@ -68,7 +68,7 @@ as an `@info` log message.
 
 ## Integer dot product
 
-`Lava.dot4x8(a::UInt32, b::UInt32)` is the dot product of the four signed bytes
+`Shaders.dot4x8(a::UInt32, b::UInt32)` is the dot product of the four signed bytes
 packed in each word, accumulated in `Int32`: one `OpSDotKHR`.
 
 ## Cooperative matrices
@@ -79,7 +79,7 @@ The matrix types and operations are the [device vocabulary](vocabulary.md)'s.
 of `VK_NV_cooperative_matrix2`.
 
 ```julia
-using Lava: AcceleratedMatrix, MatrixA, MatrixB, Accumulator
+using Shaders: AcceleratedMatrix, MatrixA, MatrixB, Accumulator
 
 a = AcceleratedMatrix{Float16,16,16,MatrixA}(pointer(A), 1, 16)   # load, column-major, stride 16
 b = AcceleratedMatrix{Float16,16,16,MatrixB}(pointer(B), 1, 16)
@@ -94,8 +94,8 @@ Matrices support `muladd`, `*`, `+`, `zero`, `convert` and per-component access
 rows or columns, and `TensorLayout`/`TensorView` address a tile inside a larger
 tensor with clamping at its edges.
 
-Which shapes a device runs is a host query. `Lava.caps(device).shapes` lists them,
-`Lava.supports(device, shape)` checks one, and `Lava.bestshape(device, A, C)` picks
+Which shapes a device runs is a host query. `Shaders.caps(device).shapes` lists them,
+`Shaders.supports(device, shape)` checks one, and `Shaders.bestshape(device, A, C)` picks
 the squarest, then largest, shape for operand type `A` and accumulator `C`, or
 returns `nothing`.
 

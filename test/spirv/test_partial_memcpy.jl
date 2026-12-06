@@ -23,6 +23,7 @@
 # into memory instead of registers. That is what the shader below does.
 
 using Test
+import Shaders
 if !@isdefined(SPIRVTestUtils)
     include(joinpath(@__DIR__, "..", "spirv_test_utils.jl"))
 end
@@ -41,7 +42,7 @@ using GeometryBasics
 # directly never materialises one. The same body compiled bare passes either
 # way, which is what makes a test written that way worthless.
 function partial_copy_body(xs::Lava.LavaDeviceArray{Vec3f,1}, u::Vec3f)
-    i = Lava.vertex_index()
+    i = Shaders.vertex_index()
     v = xs[i]
     return (position = Vec4f(v[1], v[2], v[3], 1f0), out = Vec3f(u[i], u[i], u[i]))
 end

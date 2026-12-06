@@ -2,6 +2,7 @@
 # Tests entry point, topology, EmitVertex, EndPrimitive, InvocationId
 
 using Test
+import Shaders
 if !@isdefined(SPIRVTestUtils)
     include(joinpath(@__DIR__, "..", "spirv_test_utils.jl"))
 end
@@ -14,13 +15,13 @@ using GeometryBasics
         function passthrough_geom()
             # Just pass through a single vertex
             Lava.set_position!(Vec4f(0.0f0, 0.0f0, 0.0f0, 1.0f0))
-            Lava.emit_vertex!()
-            Lava.end_primitive!()
+            Shaders.emit_vertex!()
+            Shaders.end_primitive!()
             return nothing
         end
-        config = Lava.GeometryConfig(;
-            input=Lava.TriangleList(),
-            output=Lava.TriangleStrip(),
+        config = Shaders.GeometryConfig(;
+            input=Shaders.TriangleList(),
+            output=Shaders.TriangleStrip(),
             max_vertices=3,
             invocations=1
         )
@@ -50,13 +51,13 @@ using GeometryBasics
         function geom_invocation()
             inv = Lava.invocation_id()
             Lava.set_position!(Vec4f(Float32(inv), 0.0f0, 0.0f0, 1.0f0))
-            Lava.emit_vertex!()
-            Lava.end_primitive!()
+            Shaders.emit_vertex!()
+            Shaders.end_primitive!()
             return nothing
         end
-        config = Lava.GeometryConfig(;
-            input=Lava.TriangleList(),
-            output=Lava.TriangleStrip(),
+        config = Shaders.GeometryConfig(;
+            input=Shaders.TriangleList(),
+            output=Shaders.TriangleStrip(),
             max_vertices=3,
             invocations=2
         )
