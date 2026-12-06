@@ -66,6 +66,10 @@ mutable struct SPIRVEmitterState
     # The static_path contains the OpConstant IDs for struct field indices leading to the array.
     # Used to fold chained GEPs like array[a][b] → array[a+b] in Function storage class.
     array_element_origin::Dict{LLVM.Value, Tuple{UInt32, Vector{UInt32}, UInt32, LLVM.ArrayType}}
+    # A pointer `emit_gep!` made to one component of a vector in a workgroup array:
+    # LLVM inst → (array spirv_id, flat component index spirv_id, vector type). An
+    # access of another type through it is rebuilt from these (`emit_component_load!`).
+    vector_component_origin::Dict{LLVM.Value, Tuple{UInt32, UInt32, LLVM.VectorType}}
     # SPIR-V element type of pointer values: LLVM Value (pointer) → SPIR-V type ID of element.
     # Used to detect when a load's expected result type differs from the pointer's declared
     # element type (e.g., same LLVM struct type used for ptr<i64> and ptr<i16> members).
@@ -230,6 +234,7 @@ function SPIRVEmitterState(mod::SPIRVModule, type_ctx::SPIRVTypeContext)
         Dict{LLVM.BasicBlock, LLVM.BasicBlock}(),
         Dict{Tuple{UInt32, UInt32}, UInt32}(),
         Dict{LLVM.Value, Tuple{UInt32, Vector{UInt32}, UInt32, LLVM.ArrayType}}(),
+        Dict{LLVM.Value, Tuple{UInt32, UInt32, LLVM.VectorType}}(),  # vector_component_origin
         Dict{LLVM.Value, UInt32}(),
         nothing, nothing,  # rt_tlas_var_id, rt_accel_type_id
         Dict{Tuple{String, Int, Int, UInt32, UInt32}, UInt32}(),  # coopmat types
@@ -1644,6 +1649,176 @@ function finish_reconciled_load!(state::SPIRVEmitterState, inst::LLVM.LoadInst, 
     state.value_map[inst] = result_id
 end
 
+# ── Accesses through a pointer to one component of a workgroup vector ──
+#
+# `emit_gep!` lowers `gep half` on a `[N x <4 x half>]` workgroup array to an access
+# chain to one half (`vector_component_origin`). A logical pointer cannot be retyped,
+# so a load or store of another type through it (LLVM folds a `<4 x half>` to
+# `<2 x i32>` bitcast into the access) goes through pointers to the vector or to
+# each component it spans, and the value is bitcast.
+
+function bitcast_value!(state::SPIRVEmitterState, id::UInt32, from::LLVM.LLVMType, to::LLVM.LLVMType)
+    from == to && return id
+    result = fresh_id!(state.mod)
+    encode_instruction!(state.mod.functions, Op.OpBitcast, map_type!(state.type_ctx, to), result, id)
+    return result
+end
+
+# An access of `ty` that covers exactly one vector: as wide, without padding, and
+# aligned to it. A workgroup array is aligned to at least its element
+# (`lava_alloc_shared`), so its vectors sit at multiples of their size and such an
+# access starts at component zero.
+function whole_vector_access(state::SPIRVEmitterState, vec::LLVM.VectorType, ty::LLVM.LLVMType, align::Integer)
+    dl = state.data_layout::LLVM.DataLayout
+    size = Int(LLVM.abi_size(dl, vec))
+    return LLVM.API.LLVMSizeOfTypeInBits(dl, ty) == LLVM.API.LLVMSizeOfTypeInBits(dl, vec) == 8size &&
+           LLVM.abi_alignment(dl, vec) == size && align >= size
+end
+
+access_leaf(ty::LLVM.VectorType) = ty.element_type
+access_leaf(ty::LLVM.LLVMType) = ty
+
+# How many components of `vec` an access of `ty` spans.
+function component_count(state::SPIRVEmitterState, vec::LLVM.VectorType, ty::LLVM.LLVMType)
+    dl = state.data_layout::LLVM.DataLayout
+    bits = Int(LLVM.API.LLVMSizeOfTypeInBits(dl, ty))
+    n, rest = divrem(bits, Int(LLVM.API.LLVMSizeOfTypeInBits(dl, vec.element_type)))
+    scalar_bit_width(access_leaf(ty)) !== nothing && n >= 1 && rest == 0 ||
+        error("Cannot access a $ty through a pointer to a component of a workgroup $vec: " *
+              "it is not a whole number of components")
+    return n
+end
+
+# The vector holding flat component `index`, for an access that starts at component zero.
+function vector_pointer!(state::SPIRVEmitterState, base_id::UInt32, index::UInt32, vec::LLVM.VectorType)
+    u32 = map_type!(state.type_ctx, LLVM.Int32Type())
+    vector_index = fresh_id!(state.mod)
+    encode_instruction!(state.mod.functions, Op.OpUDiv, u32, vector_index, index,
+                        emit_constant_u32!(state.mod, UInt32(vec.length)))
+    ptr = fresh_id!(state.mod)
+    ptr_ty = map_pointer_type!(state.type_ctx, map_type!(state.type_ctx, vec), SC.Workgroup)
+    encode_instruction!(state.mod.functions, Op.OpAccessChain, ptr_ty, ptr, base_id, vector_index)
+    return ptr
+end
+
+# Flat component `index + step`, which may lie in a later vector than `index`.
+function component_pointer!(state::SPIRVEmitterState, base_id::UInt32, index::UInt32,
+                            step::Integer, vec::LLVM.VectorType)
+    u32 = map_type!(state.type_ctx, LLVM.Int32Type())
+    flat = fresh_id!(state.mod)
+    encode_instruction!(state.mod.functions, Op.OpIAdd, u32, flat, index,
+                        emit_constant_u32!(state.mod, UInt32(step)))
+    width = emit_constant_u32!(state.mod, UInt32(vec.length))
+    vector_index, component = fresh_id!(state.mod), fresh_id!(state.mod)
+    encode_instruction!(state.mod.functions, Op.OpUDiv, u32, vector_index, flat, width)
+    encode_instruction!(state.mod.functions, Op.OpUMod, u32, component, flat, width)
+    ptr = fresh_id!(state.mod)
+    ptr_ty = map_pointer_type!(state.type_ctx, map_type!(state.type_ctx, vec.element_type), SC.Workgroup)
+    encode_instruction!(state.mod.functions, Op.OpAccessChain, ptr_ty, ptr, base_id, vector_index, component)
+    return ptr
+end
+
+# `parts`, consecutive values of the scalar `comp`, as one value of `ty` with their bits.
+# A SPIR-V vector holds at most four: more are grouped by the elements of `ty`.
+function compose_components!(state::SPIRVEmitterState, parts::AbstractVector{UInt32},
+                             comp::LLVM.LLVMType, ty::LLVM.LLVMType)
+    n = length(parts)
+    n == 1 && return bitcast_value!(state, parts[1], comp, ty)
+    n <= 4 || return compose_elements!(state, parts, comp, ty)
+    vec = LLVM.VectorType(comp, n)
+    packed = fresh_id!(state.mod)
+    encode_instruction!(state.mod.functions, Op.OpCompositeConstruct,
+                        map_type!(state.type_ctx, vec), packed, parts...)
+    return bitcast_value!(state, packed, vec, ty)
+end
+
+function compose_elements!(state::SPIRVEmitterState, parts::AbstractVector{UInt32},
+                           comp::LLVM.LLVMType, ty::LLVM.VectorType)
+    g = length(parts) ÷ ty.length
+    elements = [compose_components!(state, view(parts, (i-1)*g+1:i*g), comp, ty.element_type)
+                for i in 1:ty.length]
+    result = fresh_id!(state.mod)
+    encode_instruction!(state.mod.functions, Op.OpCompositeConstruct,
+                        map_type!(state.type_ctx, ty), result, elements...)
+    return result
+end
+
+compose_elements!(::SPIRVEmitterState, parts::AbstractVector{UInt32}, comp::LLVM.LLVMType, ty::LLVM.LLVMType) =
+    error("Cannot build a $ty from $(length(parts)) workgroup components of type $comp")
+
+# The inverse: `val_id` of `ty` as `n` consecutive values of the scalar `comp`.
+function decompose_components!(state::SPIRVEmitterState, val_id::UInt32, ty::LLVM.LLVMType,
+                               comp::LLVM.LLVMType, n::Integer)
+    n == 1 && return UInt32[bitcast_value!(state, val_id, ty, comp)]
+    n <= 4 || return decompose_elements!(state, val_id, ty, comp, n)
+    vec = LLVM.VectorType(comp, n)
+    packed = bitcast_value!(state, val_id, ty, vec)
+    comp_ty = map_type!(state.type_ctx, comp)
+    return map(0:n-1) do j
+        part = fresh_id!(state.mod)
+        encode_instruction!(state.mod.functions, Op.OpCompositeExtract, comp_ty, part, packed, UInt32(j))
+        part
+    end
+end
+
+function decompose_elements!(state::SPIRVEmitterState, val_id::UInt32, ty::LLVM.VectorType,
+                             comp::LLVM.LLVMType, n::Integer)
+    elem_ty = map_type!(state.type_ctx, ty.element_type)
+    parts = UInt32[]
+    for i in 0:ty.length-1
+        element = fresh_id!(state.mod)
+        encode_instruction!(state.mod.functions, Op.OpCompositeExtract, elem_ty, element, val_id, UInt32(i))
+        append!(parts, decompose_components!(state, element, ty.element_type, comp, n ÷ ty.length))
+    end
+    return parts
+end
+
+decompose_elements!(::SPIRVEmitterState, ::UInt32, ty::LLVM.LLVMType, comp::LLVM.LLVMType, n::Integer) =
+    error("Cannot split a $ty into $n workgroup components of type $comp")
+
+# A load of `ty` through `ptr_id`, a pointer to one component of a workgroup vector
+# (`vector_component_origin`). One that covers a whole vector loads the vector; any
+# other loads each component it spans. Either way the value is bitcast to `ty`.
+function emit_component_load!(state::SPIRVEmitterState, origin, ptr_id::UInt32,
+                              ty::LLVM.LLVMType, align::Integer)
+    base_id, index, vec = origin
+    access = MemOp.Aligned | nonprivate(SC.Workgroup)
+    if whole_vector_access(state, vec, ty, align)
+        whole = fresh_id!(state.mod)
+        encode_instruction!(state.mod.functions, Op.OpLoad, map_type!(state.type_ctx, vec), whole,
+                            vector_pointer!(state, base_id, index, vec), access, get_alignment_for_type(vec))
+        return bitcast_value!(state, whole, vec, ty)
+    end
+    comp = vec.element_type
+    parts = map(0:component_count(state, vec, ty)-1) do j
+        part = fresh_id!(state.mod)
+        ptr = j == 0 ? ptr_id : component_pointer!(state, base_id, index, j, vec)
+        encode_instruction!(state.mod.functions, Op.OpLoad, map_type!(state.type_ctx, comp), part,
+                            ptr, access, get_alignment_for_type(comp))
+        part
+    end
+    return compose_components!(state, parts, comp, ty)
+end
+
+# The store counterpart of `emit_component_load!`.
+function emit_component_store!(state::SPIRVEmitterState, origin, ptr_id::UInt32, val_id::UInt32,
+                               ty::LLVM.LLVMType, align::Integer)
+    base_id, index, vec = origin
+    access = MemOp.Aligned | nonprivate(SC.Workgroup)
+    if whole_vector_access(state, vec, ty, align)
+        encode_instruction!(state.mod.functions, Op.OpStore, vector_pointer!(state, base_id, index, vec),
+                            bitcast_value!(state, val_id, ty, vec), access, get_alignment_for_type(vec))
+        return
+    end
+    comp = vec.element_type
+    parts = decompose_components!(state, val_id, ty, comp, component_count(state, vec, ty))
+    for (j, part) in enumerate(parts)
+        ptr = j == 1 ? ptr_id : component_pointer!(state, base_id, index, j - 1, vec)
+        encode_instruction!(state.mod.functions, Op.OpStore, ptr, part, access, get_alignment_for_type(comp))
+    end
+    return
+end
+
 function emit_load!(state::SPIRVEmitterState, inst::LLVM.LoadInst)
     LLVM.isatomic(inst) && return emit_atomic_load!(state, inst)
     ptr = inst.operands[1]
@@ -1658,6 +1833,11 @@ function emit_load!(state::SPIRVEmitterState, inst::LLVM.LoadInst)
     end
 
     ptr_id = get_value_id!(state, ptr)
+    origin = get(state.vector_component_origin, ptr, nothing)
+    if origin !== nothing && load_ty != origin[3].element_type
+        state.value_map[inst] = emit_component_load!(state, origin, ptr_id, load_ty, inst.alignment)
+        return
+    end
     # When loading a pointer value (e.g., extracting a Ptr{T} from a struct),
     # the result is a typed pointer in SPIR-V. Use the PTM to resolve.
     result_ty = if load_ty isa LLVM.PointerType
@@ -2557,6 +2737,11 @@ function emit_store!(state::SPIRVEmitterState, inst::LLVM.StoreInst)
 
     val_id = get_value_id!(state, value)
     ptr_id = get_value_id!(state, ptr)
+    origin = get(state.vector_component_origin, ptr, nothing)
+    if origin !== nothing && store_ty != origin[3].element_type
+        emit_component_store!(state, origin, ptr_id, val_id, store_ty, inst.alignment)
+        return
+    end
 
     # Handle struct-pointer mismatch for stores (same as loads):
     # If the stored type is a scalar but the pointer points to a composite, drill down.
@@ -3957,6 +4142,7 @@ function emit_gep!(state::SPIRVEmitterState, inst::LLVM.GetElementPtrInst)
                                 result, base_id, vector_index, component)
             state.value_map[inst] = result
             set_pointee_type!(state.type_ctx.ptm, inst, source_ty; priority=5)
+            state.vector_component_origin[inst] = (base_id, index, base_pointee.element_type)
             return
         end
         if sc != SC.PhysicalStorageBuffer && base_pointee isa LLVM.ArrayType &&

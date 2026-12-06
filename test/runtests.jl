@@ -102,6 +102,7 @@ import .SPIRVTestUtils: check, check_not, check_dag, check_sequence, check_count
         include(joinpath(@__DIR__, "test_dynamic_memset.jl"))
         include(joinpath(@__DIR__, "test_fpclasses.jl"))
         include(joinpath(@__DIR__, "test_workgroup_byte_offsets.jl"))
+        include(joinpath(@__DIR__, "test_workgroup_component_access.jl"))
         include(joinpath(@__DIR__, "test_argument_loads.jl"))
     end
 
