@@ -52,7 +52,7 @@ intrinsics count from zero, as SPIR-V does.
 A stage whose execution modes are part of the module takes a `config`:
 
 * geometry: `GeometryConfig(; input, output, max_vertices, invocations)`, with the
-  input and output [`Topology`](@ref);
+  input and output `Shaders.Topology`;
 * tessellation: [`TessConfig`](@ref)`(; vertices, spacing, winding, domain)`;
 * mesh: `MeshConfig`, the vertex and primitive limits and the output topology.
 

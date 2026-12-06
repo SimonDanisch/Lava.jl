@@ -15,17 +15,10 @@ LavaDeviceArray
 
 ## Stage configuration
 
+Topologies and `GeometryConfig` are the device vocabulary's (`Shaders`); the
+tessellation configuration is Lava's.
+
 ```@docs
-Topology
-TriangleList
-TriangleStrip
-LineList
-LineStrip
-PointList
-PatchList
-LineListAdjacency
-LineStripAdjacency
-GeometryConfig
 TessConfig
 TessSpacing
 EqualSpacing
