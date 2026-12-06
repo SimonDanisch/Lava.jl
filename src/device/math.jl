@@ -343,7 +343,56 @@ end
 # log10 — composition from log2
 @lava_device_override @inline Base.log10(x::Float32) = log2(x) * Float32(0.30102999566398114)
 
-# No `clamp` override: Base's comparisons pass a NaN through, `min(max(x, lo), hi)` did not.
+# ── clamp ──
+#
+# Base's `clamp(x, lo, hi)` is `x > hi ? hi : x < lo ? lo : x`: a NaN `x` passes
+# through, as does -0.0 between 0.0 and 1.0, since a comparison with a NaN is false and
+# -0.0 == 0.0. Emitted as it is, two float comparisons each choosing between its own
+# operands, and a driver may make those its min/max instructions: without
+# `SignedZeroInfNanPreserve` (see `isfinite` below for why the module does not ask
+# for it) it may assume no NaN and ignore the sign of a zero. NVIDIA does (RTX 3070
+# Laptop, driver 621.47): `clamp(NaN32, 0f0, 1f0)` was 0 and `clamp(-0f0, 0f0, 1f0)`
+# was 0f0, and with run-time bounds a NaN `x` came back as `lo`.
+#
+# So the comparisons are made on `orderkey`s, integers no float folding reaches, with a
+# NaN excluded by `isnan` (OpIsNan) as in `min`/`max` above. Not NClamp or NMin/NMax
+# with fix-ups as there: NClamp is undefined for `lo > hi`, where Base gives `hi` or
+# `lo`, and Base keeps `x` itself when it equals a bound, which neither composition of
+# minimum and maximum does. Base.FastMath has no `clamp`; `@fastmath min(max(x, lo), hi)`
+# is the native one, NMax and NMin.
+
+# The bits of the float `x` as an integer that `<` orders as it orders floats: sign and
+# magnitude as a two's complement number, so -0.0 and 0.0 are both 0. A NaN's lies
+# beyond the infinities'.
+@inline function orderkey(x::Union{Float16,Float32,Float64})
+    b = reinterpret(Signed, x)
+    m = b & typemax(b)
+    return ifelse(b < zero(b), -m, m)
+end
+
+# Base's `clamp(x, lo, hi)` decided on `orderkey`s. `x` equal to `hi` counts as above it
+# where `hiup`, and equal to `lo` as below it where `lodown`: a bound rounded to `x`'s
+# type past its own value.
+@inline function keyclamp(x::T, lo::T, hi::T, hiup::Bool, lodown::Bool) where {T<:Union{Float16,Float32,Float64}}
+    kx, kl, kh = orderkey(x), orderkey(lo), orderkey(hi)
+    above = !(isnan(x) | isnan(hi)) & ((kx > kh) | (hiup & (kx == kh)))
+    below = !(isnan(x) | isnan(lo)) & ((kx < kl) | (lodown & (kx == kl)))
+    return ifelse(above, hi, ifelse(below, lo, x))
+end
+
+for T in (Float16, Float32, Float64)
+    @eval @lava_device_override @inline Base.clamp(x::$T, lo::$T, hi::$T) = keyclamp(x, lo, hi, false, false)
+end
+
+# Bounds of another type, `clamp(x, 0, 1)`: Base compares the values exactly and converts
+# the one it picks. As the promoted type, `x` is exact and a bound may round; `x`
+# compares with the bound as with its rounding, except where it equals the rounding,
+# which is past the bound in the direction the rounding went.
+@lava_device_override @inline function Base.clamp(x::Union{Float16,Float32,Float64}, lo::Real, hi::Real)
+    T = promote_type(typeof(x), typeof(lo), typeof(hi))
+    l, h = T(lo), T(hi)
+    return keyclamp(T(x), l, h, h > hi, l < lo)
+end
 
 # copysign — IEEE bitwise sign-copy. Base's default lowers to `llvm.copysign`,
 # which the SPIR-V emitter cannot answer as `FAbs(x) * FSign(y)`: GLSL.std.450
