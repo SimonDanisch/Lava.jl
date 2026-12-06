@@ -38,6 +38,18 @@ struct WebGPUBindings
     heap_word_ptr::UInt32   # StorageBuffer pointer to one word
 end
 
+"""
+An element step off a PSB root, as `emit_psb_ptr_arithmetic!` records it: `index`
+elements from `root`. `anchored`: the root is a pointer the kernel loaded.
+`proven`: the index cannot be negative (`nonnegative`).
+"""
+struct PSBChain
+    root::UInt32
+    index::UInt32
+    anchored::Bool
+    proven::Bool
+end
+
 mutable struct SPIRVEmitterState
     # The SPIR-V module being built
     mod::SPIRVModule
@@ -179,12 +191,12 @@ mutable struct SPIRVEmitterState
     # Maps SPIR-V result IDs to their actual emitted LLVM-level type when it
     # differs from the source IR value type.
     spirv_id_llvm_type::Dict{UInt32, LLVM.LLVMType}
-    # PSB OpPtrAccessChain folding: maps a chain result id → (root_base_id, accumulated_index_id).
+    # PSB OpPtrAccessChain folding: maps a chain result id → its `PSBChain` from the root.
     # Used to flatten chained PSB access chains (`gep(gep(base, c), idx)`) into a single
     # OpPtrAccessChain from the root with a combined index, so a loop-invariant intermediate
     # (e.g. the `base + (-1)` from 1-based indexing) is never SHARED by multiple loads — NVIDIA
     # miscompiles a multi-use intermediate PSB access chain (2+ loads from it in a loop read 0).
-    psb_access_chain::Dict{UInt32, Tuple{UInt32, UInt32}}
+    psb_access_chain::Dict{UInt32, PSBChain}
     # The pointee LLVM type a pointer value was ACTUALLY emitted with. The PTM can evolve
     # between a pointer's emission and a later use (usage-inference backprop), so for
     # reconciling pointer `OpSelect` operands — which must share the result type, and which
@@ -254,7 +266,7 @@ function SPIRVEmitterState(mod::SPIRVModule, type_ctx::SPIRVTypeContext)
         nothing,  # data_layout (set by caller)
         Dict{UInt32, LLVM.LLVMType}(),  # spirv_var_pointee
         Dict{UInt32, LLVM.LLVMType}(),  # spirv_id_llvm_type
-        Dict{UInt32, Tuple{UInt32, UInt32}}(),  # psb_access_chain
+        Dict{UInt32, PSBChain}(),  # psb_access_chain
         Dict{LLVM.Value, LLVM.LLVMType}(),  # value_emitted_pointee
         Dict{LLVM.API.LLVMMetadataRef, Union{Nothing, Tuple{String, Int}}}(),  # source_loc_cache
         nothing,  # source_instruction_indices (function objects only)
@@ -4219,8 +4231,8 @@ function emit_gep!(state::SPIRVEmitterState, inst::LLVM.GetElementPtrInst)
             if sc == SC.PhysicalStorageBuffer
                 # PSB pointer arithmetic: use manual byte-offset instead of OpPtrAccessChain
                 # (OpPtrAccessChain on PSB struct pointers is broken on AMD RADV)
-                result_id = emit_psb_ptr_arithmetic!(state, base_id, idx, result_ptr_ty, source_ty;
-                    idx_llvm_ty=ops[2].value_type, base_pointee=base_pointee, idx_llvm=ops[2])
+                result_id = emit_psb_ptr_arithmetic!(state, inst, base_id, idx, result_ptr_ty, source_ty;
+                    base_pointee=base_pointee)
                 # Track pointer alignment from element stride.
                 # E.g., stride=6 (array of {i16,i16,i16}) → ptr alignment = gcd(base, 6) = 2
                 # Downstream stores of i32/float at these addresses need byte decomposition.
@@ -4534,9 +4546,9 @@ function emit_gep!(state::SPIRVEmitterState, inst::LLVM.GetElementPtrInst)
                     # PSB with element offset + one struct member index:
                     # First offset to element, then OpAccessChain for member
                     first_idx = get_value_id!(state, ops[2])
-                    elem_ptr_id = emit_psb_ptr_arithmetic!(state, base_id, first_idx,
+                    elem_ptr_id = emit_psb_ptr_arithmetic!(state, inst, base_id, first_idx,
                         map_pointer_type!(state.type_ctx, map_type!(state.type_ctx, source_ty), sc),
-                        source_ty; idx_llvm_ty=ops[2].value_type, base_pointee=base_pointee, idx_llvm=ops[2])
+                        source_ty; base_pointee=base_pointee)
                     # Track stride alignment on the result pointer (inherits from element)
                     elem_stride = compute_type_size(source_ty, state.data_layout)
                     if elem_stride > 0
@@ -4556,9 +4568,9 @@ function emit_gep!(state::SPIRVEmitterState, inst::LLVM.GetElementPtrInst)
                     # PSB with element offset + multiple indices:
                     # First offset to element, then OpAccessChain for remaining
                     first_idx = get_value_id!(state, ops[2])
-                    elem_ptr_id = emit_psb_ptr_arithmetic!(state, base_id, first_idx,
+                    elem_ptr_id = emit_psb_ptr_arithmetic!(state, inst, base_id, first_idx,
                         map_pointer_type!(state.type_ctx, map_type!(state.type_ctx, source_ty), sc),
-                        source_ty; idx_llvm_ty=ops[2].value_type, base_pointee=base_pointee, idx_llvm=ops[2])
+                        source_ty; base_pointee=base_pointee)
                     elem_stride = compute_type_size(source_ty, state.data_layout)
                     if elem_stride > 0
                         stride_align = UInt32(1 << trailing_zeros(elem_stride))
@@ -5813,30 +5825,99 @@ function infer_inner_ptr_pointee(gep_or_load::LLVM.Instruction, ptm::Union{Point
 end
 
 """
-Emit a PSB pointer element access.
+    nonnegative(v) -> Bool
 
-For scalar element types (float / int / vector) we emit `OpInBoundsPtrAccessChain`,
-which preserves the pointer's element type through to the consuming `OpLoad`/`OpStore`.
-This matters for drivers that do their own SPIR-V→LLVM lowering and vectorization
-(notably Mesa's lavapipe): if the address is computed via `OpConvertPtrToU` /
-arithmetic / `OpConvertUToPtr`, NIR loses the load's element type by the time the
-LLVM vectorizer kicks in, producing `MGATHER<unknown-size, align 1>` nodes that
-the X86 ISel can't select and crash.
+Whether the integer `v` is provably at least 0 read as a signed number: a constant
+that is, a zero extension, an `and` with an operand that is, a logical shift right
+by a positive constant, an `or`, `xor`, signed division, select, or sum, product or
+left shift without signed wrap of operands that are, a sign extension, arithmetic
+shift or signed remainder of one that is. A phi is assumed non-negative while its
+own incoming values are being proven: induction over the iterations of its loop.
+`false` when it cannot tell.
+"""
+nonnegative(v::LLVM.Value) = nonnegative(v, LLVM.PHIInst[], 16)
+
+nonnegative(::LLVM.Value, phis, depth) = false
+nonnegative(c::LLVM.ConstantInt, phis, depth) = convert(Int64, c) >= 0
+nonnegative(::LLVM.ZExtInst, phis, depth) = true
+nonnegative(v::Union{LLVM.SExtInst,LLVM.AShrInst,LLVM.SRemInst}, phis, depth) =
+    depth > 0 && nonnegative(LLVM.operands(v)[1], phis, depth - 1)
+nonnegative(v::LLVM.AndInst, phis, depth) =
+    depth > 0 && any(o -> nonnegative(o, phis, depth - 1), LLVM.operands(v))
+nonnegative(v::Union{LLVM.OrInst,LLVM.XorInst,LLVM.SDivInst}, phis, depth) =
+    depth > 0 && all(o -> nonnegative(o, phis, depth - 1), LLVM.operands(v))
+nonnegative(v::Union{LLVM.AddInst,LLVM.MulInst}, phis, depth) =
+    depth > 0 && LLVM.nsw(v) && all(o -> nonnegative(o, phis, depth - 1), LLVM.operands(v))
+nonnegative(v::LLVM.ShlInst, phis, depth) =
+    depth > 0 && LLVM.nsw(v) && nonnegative(LLVM.operands(v)[1], phis, depth - 1)
+nonnegative(v::LLVM.LShrInst, phis, depth) =
+    positive(LLVM.operands(v)[2]) || (depth > 0 && nonnegative(LLVM.operands(v)[1], phis, depth - 1))
+nonnegative(v::LLVM.SelectInst, phis, depth) =
+    depth > 0 && all(o -> nonnegative(o, phis, depth - 1), LLVM.operands(v)[2:3])
+function nonnegative(v::LLVM.PHIInst, phis, depth)
+    v in phis && return true
+    depth > 0 || return false
+    push!(phis, v)
+    proven = all(((x, _),) -> nonnegative(x, phis, depth - 1), LLVM.incoming(v))
+    pop!(phis)
+    return proven
+end
+
+positive(c::LLVM.ConstantInt) = convert(Int64, c) > 0
+positive(::LLVM.Value) = false
+
+"Whether the pointer `v` was loaded from memory: an array's base, not an address LLVM computed."
+anchored(::LLVM.LoadInst) = true
+anchored(::LLVM.Value) = false
+
+"""
+    finaluses(gep) -> Bool
+
+Whether every use of the PSB pointer `gep` accesses memory through it, or steps it by
+another element of its type, which folds into one access chain from the root
+(`emit_psb_ptr_arithmetic!`). Anything else (a byte step, a phi, a conversion to an
+integer) takes the address of `gep` itself.
+"""
+finaluses(gep::LLVM.GetElementPtrInst) = all(u -> finaluse(gep, LLVM.user(u)), LLVM.uses(gep))
+
+finaluse(gep, ::LLVM.Value) = false
+finaluse(gep, ::LLVM.LoadInst) = true
+finaluse(gep, user::LLVM.StoreInst) = LLVM.operands(user)[1] != gep
+finaluse(gep, user::Union{LLVM.AtomicRMWInst,LLVM.AtomicCmpXchgInst}) = all(!=(gep), LLVM.operands(user)[2:end])
+# The fold takes a step of the same element type off a one-index step, both by i64.
+function finaluse(gep, user::LLVM.GetElementPtrInst)
+    ops = LLVM.operands(user)
+    length(LLVM.operands(gep)) == 2 && ops[1] == gep && all(!=(gep), ops[2:end]) &&
+        API.LLVMGetGEPSourceElementType(user) == API.LLVMGetGEPSourceElementType(gep) &&
+        ops[2].value_type == LLVM.operands(gep)[2].value_type == LLVM.Int64Type()
+end
+
+"""
+    emit_psb_ptr_arithmetic!(state, gep, base_id, idx_id, result_ptr_ty, element_ty; base_pointee)
+
+Emit the first index of the PSB `gep`, `idx_id` elements of `element_ty` from the
+pointer `base_id`. Returns the result SPIR-V ID.
+
+For scalar element types (float / int / vector) this is an `OpPtrAccessChain` where
+its Element cannot be negative, which preserves the pointer's element type through
+to the consuming `OpLoad`/`OpStore`. This matters for drivers that do their own
+SPIR-V→LLVM lowering and vectorization (notably Mesa's lavapipe): if the address is
+computed via `OpConvertPtrToU` / arithmetic / `OpConvertUToPtr`, NIR loses the load's
+element type by the time the LLVM vectorizer kicks in, producing
+`MGATHER<unknown-size, align 1>` nodes that the X86 ISel can't select and crash.
 
 For struct element types we still emit manual byte-offset arithmetic — the original
 RADV bug (all threads reading element[0]) is for `OpPtrAccessChain` *on struct
 pointers*, where ArrayStride decoration interacts badly with the struct's own
 member offsets. Scalar `ptr<float, PSB>` etc. use the natural element stride and
 don't trip that bug.
-
-Returns the result SPIR-V ID.
 """
-function emit_psb_ptr_arithmetic!(state::SPIRVEmitterState, base_id::UInt32,
-                                     idx_id::UInt32, result_ptr_ty::UInt32,
-                                     element_ty::LLVM.LLVMType;
-                                     idx_llvm_ty::Union{LLVM.LLVMType, Nothing}=nothing,
-                                     base_pointee::Union{LLVM.LLVMType, Nothing}=nothing,
-                                     idx_llvm::Union{LLVM.Value, Nothing}=nothing)
+function emit_psb_ptr_arithmetic!(state::SPIRVEmitterState, gep::LLVM.GetElementPtrInst,
+                                  base_id::UInt32, idx_id::UInt32, result_ptr_ty::UInt32,
+                                  element_ty::LLVM.LLVMType;
+                                  base_pointee::Union{LLVM.LLVMType, Nothing}=nothing)
+    base_llvm, idx_llvm = LLVM.operands(gep)[1], LLVM.operands(gep)[2]
+    idx_llvm_ty = idx_llvm.value_type
     # Scalar (incl. vector / float / int) → OpPtrAccessChain.
     # Struct/array → byte arithmetic (original RADV-safe path).
     # OpPtrAccessChain is permitted in Vulkan with the PhysicalStorageBufferAddresses
@@ -5853,15 +5934,20 @@ function emit_psb_ptr_arithmetic!(state::SPIRVEmitterState, base_id::UInt32,
     type_mismatch = base_pointee !== nothing && base_pointee != element_ty
     is_scalar = !(element_ty isa LLVM.StructType) && !(element_ty isa LLVM.ArrayType)
     is_i64 = idx_llvm_ty isa LLVM.IntegerType && idx_llvm_ty.width == 64
-    # A step by a NEGATIVE CONSTANT is address arithmetic, never an
-    # `OpPtrAccessChain`: NVIDIA (RTX 4000 Ada, driver 595) reads 0 through
-    # `OpPtrAccessChain %p <-1>` once it sees %p's own offset — another access
-    # chain, or a phi of them. `flag ? a[i] : b[i]` over two views whose
-    # `getindex` adds an offset is exactly that: a phi of `a + off_a + i` and
-    # `b + off_b + i`, stepped back by the -1 of 1-based indexing, and every
-    # lane read 0. The step is still recorded as a chain below, so a further
-    # step off it folds into one access chain from the base, as before.
-    neg_step = idx_llvm isa LLVM.ConstantInt && convert(Int64, idx_llvm) < 0
+    # An `OpPtrAccessChain` Element is a signed count in SPIR-V, but NVIDIA steps it
+    # as an unsigned 32-bit one: on an RTX 3070 Laptop (driver 621.47) element
+    # 2^32 + 3 reads element 3 and a run-time element -1 loses the device; on an RTX
+    # 4000 Ada (driver 595) a constant -1 read 0. LLVM's indices are signed, and
+    # negative ones are routine: it splits the -1 of 1-based indexing off into
+    # whichever step comes last, a phi of two views' element addresses stepped by
+    # -1 (`flag ? a[i] : b[i]`), or the staged GEMM's `p = B + (g + 1)` elements,
+    # then a lane byte offset, then `p[64k - 1]`. So a step is an access chain only
+    # where its element cannot be negative: proven so (`nonnegative`), or measured
+    # from a pointer the kernel loaded, an array's base, which valid code does not
+    # address below, and used only to access memory or to step further (folded into
+    # one access chain from that base below). Any other step is address arithmetic,
+    # and still recorded, so a further step off it folds as before.
+    chain = PSBChain(base_id, idx_id, anchored(base_llvm), nonnegative(idx_llvm))
     if is_scalar && !type_mismatch
         ensure_array_stride_decoration!(state, result_ptr_ty, element_ty)
         # Chain-fold: when the base is itself a tracked PSB access chain, combine the
@@ -5871,23 +5957,19 @@ function emit_psb_ptr_arithmetic!(state::SPIRVEmitterState, base_id::UInt32,
         # miscompiled by NVIDIA (2+ loads off it in a loop read 0). The now-unused
         # intermediate is dead-code-eliminated by spirv-opt. Only folds i64-indexed
         # chains (the common float/int array case) so operand types match for OpIAdd.
-        if is_i64 && haskey(state.psb_access_chain, base_id)
-            root_id, prev_idx = state.psb_access_chain[base_id]
+        prior = is_i64 ? get(state.psb_access_chain, base_id, nothing) : nothing
+        if prior !== nothing
             i64_ty = map_type!(state.type_ctx, idx_llvm_ty)
             combined = fresh_id!(state.mod)
-            encode_instruction!(state.mod.functions, Op.OpIAdd, i64_ty, combined, prev_idx, idx_id)
-            result_id = fresh_id!(state.mod)
-            encode_instruction!(state.mod.functions, Op.OpPtrAccessChain,
-                                result_ptr_ty, result_id, root_id, combined)
-            state.psb_access_chain[result_id] = (root_id, combined)
-            return result_id
+            encode_instruction!(state.mod.functions, Op.OpIAdd, i64_ty, combined, prior.index, idx_id)
+            chain = PSBChain(prior.root, combined, prior.anchored, prior.proven && chain.proven)
         end
-        if !neg_step
+        if chain.proven || (chain.anchored && finaluses(gep))
             result_id = fresh_id!(state.mod)
             # OpPtrAccessChain result_type result_id base element
             encode_instruction!(state.mod.functions, Op.OpPtrAccessChain,
-                                result_ptr_ty, result_id, base_id, idx_id)
-            is_i64 && (state.psb_access_chain[result_id] = (base_id, idx_id))
+                                result_ptr_ty, result_id, chain.root, chain.index)
+            is_i64 && (state.psb_access_chain[result_id] = chain)
             return result_id
         end
     end
@@ -5895,14 +5977,14 @@ function emit_psb_ptr_arithmetic!(state::SPIRVEmitterState, base_id::UInt32,
     stride = UInt64(compute_type_size(element_ty, state.data_layout))
     u64_spirv = emit_type_int!(state.mod, UInt32(64), UInt32(0))
 
-    # OpConvertPtrToU: base_ptr → u64 (cached per block)
-    base_u64 = cached_psb_ptr_to_u64!(state, base_id)
+    # OpConvertPtrToU: root → u64 (cached per block)
+    base_u64 = cached_psb_ptr_to_u64!(state, chain.root)
 
-    # Ensure index is u64 — widen i32 indices to i64
-    idx_u64 = idx_id
-    if idx_llvm_ty !== nothing && idx_llvm_ty isa LLVM.IntegerType && idx_llvm_ty.width < 64
+    # Ensure index is u64 — widen i32 indices to i64 (a folded index is i64 already)
+    idx_u64 = chain.index
+    if idx_llvm_ty isa LLVM.IntegerType && idx_llvm_ty.width < 64
         idx_u64 = fresh_id!(state.mod)
-        encode_instruction!(state.mod.functions, Op.OpSConvert, u64_spirv, idx_u64, idx_id)
+        encode_instruction!(state.mod.functions, Op.OpSConvert, u64_spirv, idx_u64, chain.index)
     end
 
     # byte_offset = idx * stride
@@ -5918,8 +6000,8 @@ function emit_psb_ptr_arithmetic!(state::SPIRVEmitterState, base_id::UInt32,
     # OpConvertUToPtr: u64 → ptr
     result_id = fresh_id!(state.mod)
     encode_instruction!(state.mod.functions, Op.OpConvertUToPtr, result_ptr_ty, result_id, elem_addr_id)
-    if neg_step && is_scalar && !type_mismatch && is_i64
-        state.psb_access_chain[result_id] = (base_id, idx_id)
+    if is_scalar && !type_mismatch && is_i64
+        state.psb_access_chain[result_id] = chain
     end
 
     return result_id
