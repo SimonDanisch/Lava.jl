@@ -659,15 +659,20 @@ end
 
 # Find where two branches converge (shallow: checks direct + 1-hop successors).
 # After StructurizeCFG, convergence is always at most 1-2 hops away.
+#
+# Successor lists, not `Set`s: a block hashes by its address, so where two blocks have
+# several common successors, the first of a `Set` intersection changed from one compile
+# to the next, and with it whether a trampoline was inserted. The first common block in
+# `a`'s successor order wins (`intersect` of vectors keeps the first argument's order).
 function find_shallow_convergence(a::LLVM.BasicBlock, b::LLVM.BasicBlock)
     # Case 1: a is a direct successor of b (if-else with inverted condition)
-    b_succs = Set(b.terminator.successors)
+    b_succs = collect(b.terminator.successors)
     if a in b_succs
         return a
     end
 
     # Case 2: b is a direct successor of a (if-then pattern)
-    a_succs = Set(a.terminator.successors)
+    a_succs = collect(a.terminator.successors)
     if b in a_succs
         return b
     end
@@ -679,16 +684,16 @@ function find_shallow_convergence(a::LLVM.BasicBlock, b::LLVM.BasicBlock)
     end
 
     # Case 4: a leads to X, b leads to X (1-hop from each)
-    a_2hop = Set{LLVM.BasicBlock}()
+    a_2hop = LLVM.BasicBlock[]
     for s in a_succs
         for ss in s.terminator.successors
-            push!(a_2hop, ss)
+            ss in a_2hop || push!(a_2hop, ss)
         end
     end
-    b_2hop = Set{LLVM.BasicBlock}()
+    b_2hop = LLVM.BasicBlock[]
     for s in b_succs
         for ss in s.terminator.successors
-            push!(b_2hop, ss)
+            ss in b_2hop || push!(b_2hop, ss)
         end
     end
 

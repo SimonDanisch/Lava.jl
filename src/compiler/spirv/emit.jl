@@ -180,11 +180,14 @@ mutable struct SPIRVEmitterState
     # GEP chains. Used by psb_needs_decomposition() to detect i64 stores that need
     # decomposition into two i32 stores.
     psb_ptr_alignment::Dict{LLVM.Value, UInt32}
-    # Workgroup @localmem globals, all members of one shared Block struct.
-    # Maps LLVM global → (block_var_spirv_id, member_type_spirv_id, member_llvm_type, member_index).
-    # The function preamble emits an unwrapping OpAccessChain to member `member_index`
-    # of the shared Block variable and stores the unwrapped pointer ID in value_map.
-    wg_wrapped_vars::Dict{LLVM.Value, Tuple{UInt32, UInt32, LLVM.LLVMType, UInt32}}
+    # Workgroup @localmem globals, all members of one shared Block struct, in member
+    # (LLVM global) order: LLVM global → (block_var_spirv_id, member_type_spirv_id,
+    # member_llvm_type, member_index). The function preamble emits an unwrapping
+    # OpAccessChain to member `member_index` of the shared Block variable, in this order,
+    # and stores the unwrapped pointer ID in value_map. A list, not a `Dict`: LLVM values
+    # hash by address, so a `Dict`'s order, and the preamble's ids with it, changed from
+    # one compile to the next.
+    wg_wrapped_vars::Vector{Pair{LLVM.Value, Tuple{UInt32, UInt32, LLVM.LLVMType, UInt32}}}
     # LLVM DataLayout for correct struct field offset computation
     data_layout::Union{Nothing, LLVM.DataLayout}
     # Maps SPIR-V alloca variable IDs to their declared LLVM pointee type.
@@ -263,7 +266,7 @@ function SPIRVEmitterState(mod::SPIRVModule, type_ctx::SPIRVTypeContext)
         Dict{Tuple{UInt32, UInt32}, UInt32}(), UInt32(0),
         Dict{LLVM.Value, Int64}(),
         Dict{LLVM.Value, UInt32}(),
-        Dict{LLVM.Value, Tuple{UInt32, UInt32, LLVM.LLVMType, UInt32}}(),
+        Pair{LLVM.Value, Tuple{UInt32, UInt32, LLVM.LLVMType, UInt32}}[],
         nothing,  # data_layout (set by caller)
         Dict{UInt32, LLVM.LLVMType}(),  # spirv_var_pointee
         Dict{UInt32, LLVM.LLVMType}(),  # spirv_id_llvm_type

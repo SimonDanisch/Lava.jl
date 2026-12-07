@@ -2466,7 +2466,7 @@ function emit_combined_workgroup_block!(state::SPIRVEmitterState,
 
     for (i, gv) in enumerate(wg_globals)
         # (var, inner_type_spirv, inner_llvm_type, member_index) — preamble drills to member i.
-        state.wg_wrapped_vars[gv] = (var_id, member_spirv[i], member_lly[i], UInt32(i - 1))
+        push!(state.wg_wrapped_vars, gv => (var_id, member_spirv[i], member_lly[i], UInt32(i - 1)))
         set_pointee_type!(state.type_ctx.ptm, gv, member_lly[i]; priority=5)
         gv_name = gv.name
         isempty(gv_name) || emit_name!(mod, var_id, gv_name)
