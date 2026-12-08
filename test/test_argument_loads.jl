@@ -206,3 +206,27 @@ end
     d, _ = compile_and_disasm(call_merge_kernel!, Tuple{Lava.LavaDeviceArray{Float32,1}, CallSpan})   # validates
     @test count("OpFunctionCall", d) == 2
 end
+
+# A helper given an array argument in place, as a pointer to the array's struct, indexes
+# the array; the caller does not index a `Float32` array. The helper's object decorated
+# the data pointer's type `ArrayStride 4`, the caller's declaration of the helper did not,
+# and spirv-link refused the two signatures (DNNKernels' `q8reduce_kernel!`, which stays a
+# function of its own, called from the entry).
+@noinline function stride_helper_sum(a, n::Int32)
+    s = 0f0
+    for i in Int32(1):n
+        @inbounds s += a[i]
+    end
+    return s
+end
+function stride_helper_kernel!(out, a, n::Int32)
+    i = Lava.lava_global_invocation_id_x() + UInt32(1)
+    @inbounds out[i] = unsafe_trunc(Int32, stride_helper_sum(a, n))
+    return nothing
+end
+
+@testset "an argument's array indexed in a helper links against its caller" begin
+    d, _ = compile_and_disasm(stride_helper_kernel!,   # links and validates
+        Tuple{Lava.LavaDeviceArray{Int32,1}, Lava.LavaDeviceArray{Float32,1}, Int32})
+    @test occursin("OpFunctionCall", d)
+end
