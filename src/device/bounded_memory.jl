@@ -34,3 +34,11 @@ end
     lava_bounded_store!(UInt64(base), offset, limit, value)
     return nothing
 end
+
+# A WebGPU device's pointer is a heap and a byte offset (`device/heap.jl`): Shaders'
+# definitions reach it through their pointer primitives, a load or store a heap read or
+# write. Ordinary methods on Lava's own type, not overlays. Its store keeps Shaders'
+# branch: WGSL has no PhysicalStorageBuffer pointer for `lower_bounded_stores!` to store through.
+@inline Shaders.byte_pointer(::Type{T}, p::HeapPtr, offset) where {T} = reinterpret_pointer(T, p + offset)
+@inline Shaders.aligned_load(p::HeapPtr) = unsafe_load(p)
+@inline Shaders.aligned_store!(p::HeapPtr{T}, v::T) where {T} = (unsafe_store!(p, v); nothing)

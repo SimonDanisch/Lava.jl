@@ -64,6 +64,13 @@ function bounded_store_kernel(out, n::Int32)
     return nothing
 end
 
+function heap_bounded_kernel!(dst, src)
+    i = Lava.lava_global_invocation_id_x() % UInt32
+    v = Shaders.bounded_load(Float32, pointer(src), i * UInt32(4), UInt32(64))
+    Shaders.bounded_store!(pointer(dst), ifelse(i < UInt32(5), i * UInt32(4), typemax(UInt32)), UInt32(32), v)
+    return nothing
+end
+
 @testset "bounded stores" begin
     @testset "each becomes a selection around its store" begin
         LLVM.Context() do ctx
@@ -104,5 +111,10 @@ end
             @test !occursin(r"br i1", pre)
             @test Lava.validate_spirv(kernel.spirv_bytes) === nothing
         end
+    end
+    @testset "a WebGPU heap pointer takes Shaders' definitions" begin
+        args = Tuple{Lava.HeapDeviceArray{Float32,1},Lava.HeapDeviceArray{Float32,1}}
+        kernel = Lava.lava_compile_gpu(heap_bounded_kernel!, args; features = Lava.TargetFeatures(webgpu = true))
+        @test Lava.validate_spirv(kernel.spirv_bytes) === nothing
     end
 end
