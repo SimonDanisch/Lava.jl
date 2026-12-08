@@ -139,17 +139,14 @@ function wrap_entry_for_vulkan!(mod::LLVM.Module, entry::LLVM.Function;
     # class, and a second i64 when the kernel can raise the exception flag.
     T_i64 = LLVM.Int64Type()
     flagged = exceptions && !isempty(signals)
-    # Named when it holds the flag: a literal `{ i64, i64 }` is the same LLVM type
-    # as every two-word struct in the kernel (a `UnitRange{Int64}`), and the
-    # emitter keys SPIR-V types on the LLVM type, so the push block's `Block` and
-    # member offsets would land on that one too.
-    T_push = if flagged
-        t = LLVM.StructType("lava.push.flagged")
-        LLVM.elements!(t, [T_i64, T_i64])
-        t
-    else
-        LLVM.StructType([T_i64])
-    end
+    # Named: a literal struct is the same LLVM type as every struct of its shape in
+    # the kernel (`{ i64 }` is a `Base.OneTo{Int64}`, `{ i64, i64 }` a
+    # `UnitRange{Int64}`), and the emitter keys SPIR-V types on the LLVM type, so the
+    # push block's `Block` and member offsets would land on those too. An argument
+    # read in place types its nested structs from its own type, and a `Block`
+    # nested in it fails validation.
+    T_push = LLVM.StructType(flagged ? "lava.push.flagged" : "lava.push")
+    LLVM.elements!(T_push, flagged ? [T_i64, T_i64] : [T_i64])
     gv = LLVM.GlobalVariable(mod, T_push, "__push_constants", 2)
     gv.linkage = LLVM.API.LLVMExternalLinkage
     lowersignals!(signals, flagged ? (T_push, gv) : nothing)

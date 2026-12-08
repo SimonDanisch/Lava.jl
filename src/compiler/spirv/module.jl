@@ -1011,8 +1011,17 @@ function emit_type_array!(mod::SPIRVModule, element_type_id::UInt32, length_id::
     end
 end
 
-function emit_type_struct!(mod::SPIRVModule, member_type_ids::Vector{UInt32})
-    key = (:struct, Tuple(member_type_ids))
+"""
+    emit_type_struct!(mod, member_type_ids; name = "") -> UInt32
+
+An `OpTypeStruct` of these members, shared with every struct of the same members and
+`name`. A literal LLVM struct (`name` empty) is its members; a named one is its own type,
+as the push-constant block (`lava.push`): its `Block` decoration and member offsets must
+not reach a `Base.OneTo{Int64}`, also `{ i64 }`, inside an argument, where a nested
+`Block` fails validation.
+"""
+function emit_type_struct!(mod::SPIRVModule, member_type_ids::Vector{UInt32}; name::String = "")
+    key = (:struct, name, Tuple(member_type_ids))
     get!(mod.type_cache, key) do
         id = fresh_id!(mod)
         word_count = UInt32(2 + length(member_type_ids))
