@@ -103,8 +103,8 @@ end
                     readonly=0) -> CompilerJob
 
 The compile job of compute kernel `f` taking arguments of types `tt`, in the
-current world. `readonly` has bit `k - 1` set for each argument `k` whose memory
-nothing writes while the kernel runs (`LavaCompilerParams`).
+current world. `readonly` has bit `k - 1` set for each argument `k` the kernel only
+reads and no argument it writes reaches (`LavaCompilerParams`).
 """
 lava_kernel_job(@nospecialize(f), @nospecialize(tt); workgroup_size::NTuple{3,Int},
                 enable_ray_query::Bool = false, features::TargetFeatures = TargetFeatures(),

@@ -15,9 +15,10 @@ struct LavaCompilerParams <: GPUCompiler.AbstractCompilerParams
     # two devices with different feature sets compile the same kernel twice, as
     # they must.
     features::TargetFeatures
-    # Bit `k - 1` set for each argument `k` of the kernel's signature whose memory nothing
-    # writes while the kernel runs (Mantle's access walk decides). Its loads are marked
-    # invariant (`mark_readonly_loads!`). A flag rather than a `Lava.Const` argument type, so
+    # Bit `k - 1` set for each argument `k` of the kernel's signature that the kernel reads
+    # and does not write, and that no argument it writes reaches (Mantle's access walk
+    # decides). Its loads are marked invariant (`mark_readonly_loads!`) if the kernel's other
+    # writes provably land elsewhere. A flag rather than a `Lava.Const` argument type, so
     # the compile infers the signature the walk inferred. Bits, not a vector: the params are
     # in the inference cache's owner token, which Julia compares with `===`, so a vector
     # (even an empty one) gave every job a cache of its own.
