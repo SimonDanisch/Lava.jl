@@ -44,7 +44,8 @@ function typeat(T::LLVM.LLVMType, offset::Int, dl::LLVM.DataLayout)
                 return typeat(member, offset - start, dl)
         end
     elseif T isa LLVM.ArrayType
-        return typeat(eltype(T), offset % Int(LLVM.API.LLVMABISizeOfType(dl, eltype(T))), dl)
+        element = LLVM.element_type(T)
+        return typeat(element, offset % Int(LLVM.API.LLVMABISizeOfType(dl, element)), dl)
     end
     error("no member of $T starts at byte $offset")
 end
