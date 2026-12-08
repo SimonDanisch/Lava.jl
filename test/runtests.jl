@@ -102,6 +102,8 @@ import .SPIRVTestUtils: check, check_not, check_dag, check_sequence, check_count
         include(joinpath(@__DIR__, "test_fpclasses.jl"))
         include(joinpath(@__DIR__, "test_workgroup_byte_offsets.jl"))
         include(joinpath(@__DIR__, "test_argument_loads.jl"))
+        include(joinpath(@__DIR__, "test_narrow_store_into_field.jl"))
+        include(joinpath(@__DIR__, "test_push_block_type.jl"))
     end
 
     # ── Tier 2: validation and structure ─────────────────────────────────────
