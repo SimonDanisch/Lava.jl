@@ -4512,8 +4512,13 @@ After SROA eliminates allocas, `inttoptr i64 %bda_val to ptr` instructions
 be `inttoptr i64 %bda_val to ptr addrspace(1)` for PhysicalStorageBuffer.
 
 This pass finds `inttoptr to ptr` (addrspace 0) that feed into loads/stores/GEPs
-and converts them to addrspace 1. We also need to update any GEPs and loads/stores
-that use the converted pointer to use the correct addrspace(1) pointer type.
+and converts them to addrspace 1. A GEP on the converted pointer is rebuilt on it, so
+its result is an addrspace(1) pointer too, and so on down a chain of GEPs: an LLVM
+GEP's result type follows its base, and a use replaced by a value of another type
+leaves the module invalid (a GEP printing an addrspace(1) base and an addrspace(0)
+result, which no parser reads back). Loads and stores take the addrspace(1) pointer
+as their pointer operand. Other users keep receiving it in their addrspace(0) slot,
+which the emitter resolves by tracing pointers to their base.
 """
 function fix_inttoptr_addrspace!(mod::LLVM.Module)
     T_i8 = LLVM.Int8Type()
@@ -4550,14 +4555,28 @@ function fix_inttoptr_addrspace!(mod::LLVM.Module)
             LLVM.@dispose builder=LLVM.IRBuilder() begin
                 LLVM.position!(builder, insertion_point(old_inst))
                 new_inst = LLVM.inttoptr!(builder, src_val, T_ptr_as1, "bda_ptr")
-                # Update all uses: replace addrspace(0) pointer with addrspace(1)
-                # For GEPs, loads, stores — they work with opaque pointers,
-                # the address space is determined by the pointer operand.
-                LLVM.replace_uses!(old_inst, new_inst)
-                LLVM.erase!(old_inst)
+                replace_pointer_addrspace!(builder, old_inst, new_inst)
             end
         end
     end
+end
+
+"""Replace pointer `old` by `new`, the same address in another address space, and erase
+`old`. A GEP whose base is `old` is rebuilt on `new` (same source element type, indices
+and inbounds flag), recursively, so every GEP result carries `new`'s address space."""
+function replace_pointer_addrspace!(builder, old::LLVM.Instruction, new::LLVM.Value)
+    for use in collect(LLVM.uses(old))
+        gep = LLVM.user(use)
+        gep isa LLVM.GetElementPtrInst && LLVM.operands(gep)[1] == old || continue
+        LLVM.position!(builder, insertion_point(gep))
+        source = LLVM.LLVMType(LLVM.API.LLVMGetGEPSourceElementType(gep))
+        indices = collect(LLVM.Value, LLVM.operands(gep)[2:end])
+        rebuilt = LLVM.gep!(builder, source, new, indices, LLVM.name(gep))
+        LLVM.API.LLVMSetIsInBounds(rebuilt, LLVM.API.LLVMIsInBounds(gep))
+        replace_pointer_addrspace!(builder, gep, rebuilt)
+    end
+    LLVM.replace_uses!(old, new)
+    LLVM.erase!(old)
 end
 
 """

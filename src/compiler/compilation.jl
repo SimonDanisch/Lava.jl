@@ -1169,10 +1169,9 @@ function run_llvm_passes!(mod::LLVM.Module, entry_fn::LLVM.Function;
     # for BDA pointer fields. These should be addrspace 1 (PhysicalStorageBuffer)
     # for correct SPIR-V emission. Convert them and update all downstream uses.
     fix_inttoptr_addrspace!(mod)
-    # Note: IR is temporarily invalid here — addrspace(1) inttoptr results are used by
-    # GEPs that still reference the original addrspace(0) type. The SPIR-V emitter
-    # handles this correctly, and subsequent passes don't depend on address space
-    # consistency in GEP source types. Skipping verify here.
+    # GEP chains on the converted pointers are rebuilt in addrspace(1). Other users
+    # (phis, selects, calls) still receive an addrspace(1) value in an addrspace(0)
+    # slot, which the SPIR-V emitter resolves by tracing to the base. Skipping verify here.
 
     # ── Remove Julia runtime artifacts from inlined error paths ──
     # After force-inlining, error/boxing helpers may reference Julia runtime:
@@ -1181,10 +1180,10 @@ function run_llvm_passes!(mod::LLVM.Module, entry_fn::LLVM.Function;
     # These are dead error paths that will never execute on GPU. Remove them
     # so the SPIR-V emitter doesn't need to handle runtime declarations.
     remove_julia_runtime_artifacts!(mod)
-    # After fix_inttoptr_addrspace!, IR has addrspace mismatches in GEPs (addrspace(1)
-    # pointers used by addrspace(0) typed GEPs). This is handled correctly by the SPIR-V
-    # emitter but makes LLVM.verify fail. Disable per-pass verification for the rest.
-    # The final SPIR-V output is validated by spirv-val instead.
+    # After fix_inttoptr_addrspace!, users other than GEPs, loads and stores may hold an
+    # addrspace(1) pointer in an addrspace(0) slot. The SPIR-V emitter handles it but
+    # LLVM.verify does not. Disable per-pass verification for the rest. The final
+    # SPIR-V output is validated by spirv-val instead.
     verify_passes = false
 
     # ── Lower LLVM intrinsics unsupported by SPIR-V ──
