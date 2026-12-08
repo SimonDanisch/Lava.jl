@@ -181,3 +181,28 @@ end
     d, _ = compile_and_disasm(f, Tuple{Lava.LavaDeviceArray{Float32,1}, HelperCam})   # validates
     @test occursin("OpFunctionCall", d)
 end
+
+# One helper, given an argument by one call and a local by another: Lava's `cartesian_at`,
+# called with KernelAbstractions' iteration space and with a `CartesianIndices` the kernel
+# built (Mantle's computed multi-index reads). The parameter is a private pointer, so the
+# call that passes the argument's bytes passes a local copy of them; the emitter met the
+# device address as a private one before ("Cannot lower a byte offset off a pointer to i64
+# in Function storage").
+struct CallSpan
+    lo::Int64
+    hi::Int64
+    step::Int64
+    pad::Int64
+end
+@noinline call_span(r::CallSpan, i::Int64) = r.lo + i * r.step - r.hi + r.pad
+function call_merge_kernel!(out, r::CallSpan)
+    i = Int64(Lava.lava_global_invocation_id_x()) + 1
+    mine = CallSpan(r.lo + i, r.hi, 2r.step, r.pad)
+    @inbounds out[i] = Float32(call_span(r, i) + call_span(mine, i))
+    return nothing
+end
+
+@testset "an argument and a local passed to one helper" begin
+    d, _ = compile_and_disasm(call_merge_kernel!, Tuple{Lava.LavaDeviceArray{Float32,1}, CallSpan})   # validates
+    @test count("OpFunctionCall", d) == 2
+end
