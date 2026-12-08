@@ -385,6 +385,8 @@ function GPUCompiler.isintrinsic(::LavaCompilerJob, fn::String)
     # "unsupported tensor-addressing op") rather than silently accepting.
     startswith(fn, "_lava_coopmat_") && return true
     startswith(fn, "_lava_tensor_") && return true
+    # Bounds-checked stores, a selection each after structurization (`lower_bounded_stores!`).
+    startswith(fn, "_lava_bounded_store_") && return true
     # A throw's flag store, which `wrap_entry_for_vulkan!` lowers (or deletes)
     # before anything is emitted.
     fn == "_lava_signal_exception" && return true

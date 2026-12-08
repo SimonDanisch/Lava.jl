@@ -1457,6 +1457,11 @@ function run_llvm_passes!(mod::LLVM.Module, entry_fn::LLVM.Function;
     widen_odd_integers!(mod)
     checkpoint("widen_odd_integers!")
 
+    # ── Bounds-checked stores, each a selection of its own ──
+    # After every pass that reasons about the CFG: the structurizer never sees them.
+    lower_bounded_stores!(mod)
+    checkpoint("lower_bounded_stores!")
+
     return nothing
 end
 

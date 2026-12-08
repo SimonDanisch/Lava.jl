@@ -97,6 +97,7 @@ include("compiler/passes/structurize_cfg.jl")
 include("compiler/passes/prepare_vulkan.jl")
 include("compiler/passes/private_arguments.jl")
 include("compiler/passes/lower_intrinsics.jl")
+include("compiler/passes/bounded_stores.jl")  # Shaders.bounded_store! as a selection, after structurization
 include("compiler/passes/exact_narrowing.jl")
 include("compiler/passes/wide_division.jl")
 include("compiler/passes/odd_integers.jl")
@@ -132,6 +133,7 @@ include("runtime/intrinsics.jl")
 include("device/heap.jl")                  # HeapPtr: memory on WebGPU
 include("device/devicearray.jl")            # PointerArray and its device aliases
 include("device/constarray.jl")             # Const: a LavaDeviceArray the kernel only reads
+include("device/bounded_memory.jl")         # bounds-checked stores, a selection after structurization
 include("device/atomics.jl")
 include("device/subgroup.jl")
 include("device/kernelinterface.jl")        # KernelInterface's device half

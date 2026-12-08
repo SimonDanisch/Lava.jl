@@ -76,6 +76,7 @@ import .SPIRVTestUtils: check, check_not, check_dag, check_sequence, check_count
         include(joinpath(@__DIR__, "test_private_alias_bounds.jl"))
         include(joinpath(@__DIR__, "test_punned_store_into_array.jl"))
         include(joinpath(@__DIR__, "test_select_private_device_load.jl"))
+        include(joinpath(@__DIR__, "test_bounded_stores.jl"))
         include(joinpath(@__DIR__, "test_subword_integer_alloca.jl"))
         include(joinpath(@__DIR__, "test_memcpy_chunk_alignment.jl"))
         include(joinpath(@__DIR__, "test_memset_run_time_length.jl"))
