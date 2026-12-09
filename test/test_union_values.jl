@@ -10,7 +10,8 @@ import .SPIRVTestUtils: compile_and_disasm
 
 # Julia returns a union as `{ ptr, i8 }`, a box pointer that is null on the device and
 # a selector, and picks the whole pair. With two uses of the choice InstCombine leaves
-# it, and the emitter cannot type a struct holding a pointer.
+# it, and the emitter cannot type a struct holding a pointer. (The select, LLVM 20's
+# InstCombine folds by itself, Julia 1.13 on; LLVM 18's, Julia 1.12's, does not.)
 const UNION_RETURN_IR = """
 define i32 @select_return(i1 %c, i32 %x) {
 entry:
@@ -52,10 +53,8 @@ function union_return_bodies(split::Bool)
 end
 
 @testset "a union return's box pointer folds away" begin
-    # Negative control: InstCombine alone keeps the pairs.
-    for body in values(union_return_bodies(false))
-        @test occursin("{ ptr, i8 }", body)
-    end
+    # Negative control: InstCombine alone keeps the pair a phi picks.
+    @test occursin("{ ptr, i8 }", union_return_bodies(false)["phi_return"])
     for body in values(union_return_bodies(true))
         @test !occursin("{ ptr, i8 }", body)
         @test !occursin(r"icmp \w+ ptr", body)
