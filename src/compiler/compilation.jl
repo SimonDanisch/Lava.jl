@@ -1136,6 +1136,7 @@ function run_llvm_passes!(mod::LLVM.Module, entry_fn::LLVM.Function;
     # survive into lava_ir_2_postsroa.ll). Adding rounds was measured a net loss —
     # the model went 20.6 -> 18.6 steps/s, because extra InstCombine pessimises
     # more than extra SROA recovers.
+    split_aggregate_choices!(mod)
     instcombine!()
     LLVM.run!(LLVM.SROAPass(), mod)
     instcombine!()
@@ -1938,8 +1939,9 @@ function force_inline_all!(mod::LLVM.Module, entry_fn::LLVM.Function;
             isempty(fn.blocks) && continue
             startswith(fn.name, "llvm.") && continue
             fn === entry_fn && continue
-            fn_ty = fn.function_type
-            fn_ty.return_type isa LLVM.PointerType || continue
+            # Also Julia's `{ ptr, i8 }` of an isbits-union return (passes/union_returns.jl).
+            ret = fn.function_type.return_type
+            ret isa LLVM.PointerType || union_return(ret) || continue
             attrs = fn.function_attributes
             delete!(attrs, LLVM.EnumAttribute("noinline"))
             push!(attrs, LLVM.EnumAttribute("alwaysinline"))
