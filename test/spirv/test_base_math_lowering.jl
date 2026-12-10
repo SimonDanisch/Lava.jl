@@ -57,6 +57,20 @@ end
     @test !occursin("OpIsNan", f)
 end
 
+# Base's two selects alone, NVIDIA's compiler turns into `max`/`min` (no
+# `SignedZeroInfNanPreserve`): a NaN came back 0, and -0.0 came back 0.0.
+function bl_clamp!(out, x)
+    i = Int(KernelInterface.get_global_id().x)
+    @inbounds out[i] = clamp(x[i], 0f0, 1f0)
+    return nothing
+end
+
+@testset "clamp keeps a NaN and the sign of a zero" begin
+    d, _ = compile_and_disasm(bl_clamp!, BLF32)
+    @test occursin("OpIsNan", d)                          # a NaN `x` is `x`
+    @test occursin(r"OpBitwiseAnd %uint %\w+ %uint_2147483648", d)   # `x`'s sign on the result
+end
+
 @testset "a negative constant converts as signed after spirv-opt" begin
     # spirv-opt inlines `bl_tofloat` and folds the conversion. It reads the operand's type
     # for the signedness, and an unsigned one made -3 into 4.2949673e9.

@@ -343,7 +343,19 @@ end
 # log10 — composition from log2
 @lava_device_override @inline Base.log10(x::Float32) = log2(x) * Float32(0.30102999566398114)
 
-# No `clamp` override: Base's comparisons pass a NaN through, `min(max(x, lo), hi)` did not.
+# clamp — Base's comparisons and selects, then the two cases a driver changes repaired.
+# Without `SignedZeroInfNanPreserve` NVIDIA's compiler turns `x < lo ? lo : x` into a
+# `max`: `clamp(NaN32, 0f0, 1f0)` came back 0 and `clamp(-0f0, 0f0, 1f0)` came back 0f0 on
+# an RTX 4000 Ada. A NaN `x` is `x` (`isnan` is an `OpIsNan` no driver folds), and a result
+# equal to `x` is `x` with its sign (the bitwise `copysign` below); `min(max(x, lo), hi)`
+# alone did not pass a NaN through.
+@lava_device_override @inline function Base.clamp(x::X, lo::L, hi::H) where {X<:Base.IEEEFloat, L<:Real, H<:Real}
+    T = promote_type(X, L, H)
+    y = convert(T, x)
+    r = ifelse(x > hi, convert(T, hi), ifelse(x < lo, convert(T, lo), y))
+    r = ifelse(y == r, copysign(r, y), r)
+    return ifelse(isnan(y), y, r)
+end
 
 # copysign — IEEE bitwise sign-copy. Base's default lowers to `llvm.copysign`,
 # which the SPIR-V emitter cannot answer as `FAbs(x) * FSign(y)`: GLSL.std.450
