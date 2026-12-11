@@ -57,18 +57,32 @@ end
     @test !occursin("OpIsNan", f)
 end
 
-# Base's two selects alone, NVIDIA's compiler turns into `max`/`min` (no
-# `SignedZeroInfNanPreserve`): a NaN came back 0, and -0.0 came back 0.0.
 function bl_clamp!(out, x)
     i = Int(KernelInterface.get_global_id().x)
     @inbounds out[i] = clamp(x[i], 0f0, 1f0)
     return nothing
 end
 
-@testset "clamp keeps a NaN and the sign of a zero" begin
+function bl_clamp_bounds!(out, x, lo, hi)
+    i = Int(KernelInterface.get_global_id().x)
+    @inbounds out[i] = clamp(x[i], lo[i], hi[i])
+    return nothing
+end
+
+@testset "clamp compares integer order keys" begin
+    function check_clamp(d)
+        @test occursin("OpIsNan", d)
+        @test !occursin(r"OpF(?:Ord|Unord)\w+", d)
+        @test !any(op -> ext(d, op), ("FClamp", "NClamp", "FMin", "FMax", "NMin", "NMax"))
+    end
+
     d, _ = compile_and_disasm(bl_clamp!, BLF32)
-    @test occursin("OpIsNan", d)                          # a NaN `x` is `x`
-    @test occursin(r"OpBitwiseAnd %uint %\w+ %uint_2147483648", d)   # `x`'s sign on the result
+    check_clamp(d)
+    for T in (Float16, Float32, Float64)
+        A = Lava.LavaDeviceArray{T,1}
+        d, _ = compile_and_disasm(bl_clamp_bounds!, NTuple{4,A})
+        check_clamp(d)
+    end
 end
 
 @testset "a negative constant converts as signed after spirv-opt" begin

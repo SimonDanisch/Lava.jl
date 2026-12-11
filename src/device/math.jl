@@ -343,18 +343,30 @@ end
 # log10 — composition from log2
 @lava_device_override @inline Base.log10(x::Float32) = log2(x) * Float32(0.30102999566398114)
 
-# clamp — Base's comparisons and selects, then the two cases a driver changes repaired.
-# Without `SignedZeroInfNanPreserve` NVIDIA's compiler turns `x < lo ? lo : x` into a
-# `max`: `clamp(NaN32, 0f0, 1f0)` came back 0 and `clamp(-0f0, 0f0, 1f0)` came back 0f0 on
-# an RTX 4000 Ada. A NaN `x` is `x` (`isnan` is an `OpIsNan` no driver folds), and a result
-# equal to `x` is `x` with its sign (the bitwise `copysign` below); `min(max(x, lo), hi)`
-# alone did not pass a NaN through.
+# Order the float's sign and magnitude as a signed integer. Both zeros compare
+# equal, and the original bits are kept when choosing the result.
+@inline function clamp_order_key(bits::Signed)
+    magnitude = bits & typemax(bits)
+    return ifelse(bits < zero(bits), -magnitude, magnitude)
+end
+
+# Without SignedZeroInfNanPreserve, a driver can fold floating compares and
+# selects into min/max and lose NaNs or the sign of a zero.
 @lava_device_override @inline function Base.clamp(x::X, lo::L, hi::H) where {X<:Base.IEEEFloat, L<:Real, H<:Real}
     T = promote_type(X, L, H)
-    y = convert(T, x)
-    r = ifelse(x > hi, convert(T, hi), ifelse(x < lo, convert(T, lo), y))
-    r = ifelse(y == r, copysign(r, y), r)
-    return ifelse(isnan(y), y, r)
+    T <: Base.IEEEFloat || return x > hi ? convert(T, hi) : x < lo ? convert(T, lo) : convert(T, x)
+    value, lower, upper = convert(T, x), convert(T, lo), convert(T, hi)
+    value_bits = reinterpret(Signed, value)
+    lower_bits = reinterpret(Signed, lower)
+    upper_bits = reinterpret(Signed, upper)
+    key = clamp_order_key(value_bits)
+    lower_key = clamp_order_key(lower_bits)
+    upper_key = clamp_order_key(upper_bits)
+    # Base compares before converting the bounds. A rounded bound may be
+    # exactly equal to the value even though the original bound was crossed.
+    above = !(isnan(value) | isnan(upper)) & ((key > upper_key) | ((key == upper_key) & (upper > hi)))
+    below = !(isnan(value) | isnan(lower)) & ((key < lower_key) | ((key == lower_key) & (lower < lo)))
+    return reinterpret(T, ifelse(above, upper_bits, ifelse(below, lower_bits, value_bits)))
 end
 
 # copysign — IEEE bitwise sign-copy. Base's default lowers to `llvm.copysign`,
