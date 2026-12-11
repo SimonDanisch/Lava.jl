@@ -61,4 +61,4 @@ print(r.spirv_disasm)
 * [Graphics stages](graphics.md): vertex to mesh stages and their configuration
 * [Architecture](architecture.md): passes, emitter, validation and caching
 * [Debugging](debugging.md): dumps, source maps, printing from a kernel
-* [API reference](api.md) and [vocabulary reference](vocabulary_api.md)
+* [API reference](api.md)

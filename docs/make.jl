@@ -19,7 +19,6 @@ makedocs(
         "Architecture"         => "architecture.md",
         "Debugging"            => "debugging.md",
         "API reference"        => "api.md",
-        "Vocabulary reference" => "vocabulary_api.md",
     ],
     # Every public docstring has to appear in the manual.
     checkdocs = :public,

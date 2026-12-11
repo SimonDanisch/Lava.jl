@@ -10,6 +10,7 @@
 # are in one block, so the cache is per block.
 
 using Test
+import Shaders
 if !@isdefined(SPIRVTestUtils)
     include(joinpath(@__DIR__, "..", "spirv_test_utils.jl"))
 end
@@ -18,7 +19,7 @@ using GeometryBasics
 
 function tsd_frag()
     tex = Lava.GfxTexture2D(UInt32(0))
-    uv = Vec2f(Lava.frag_coord_x() / 64f0, Lava.frag_coord_y() / 64f0)
+    uv = Vec2f(Shaders.frag_coord_x() / 64f0, Shaders.frag_coord_y() / 64f0)
     c = Vec4f(0f0, 0f0, 0f0, 1f0)
     if uv[1] > 0.5f0
         c = tex[uv]

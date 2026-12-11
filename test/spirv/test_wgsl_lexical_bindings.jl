@@ -62,3 +62,70 @@ end
     wgsl = Lava.spirv_to_wgsl(reinterpret(UInt32, bytes))
     @test occursin(r"let loop_again8 = !\(v9\);\s+if \(loop_again8\) \{\s+v9 = true;.*break if !loop_again8;"s, wgsl)
 end
+
+@testset "WGSL uniform heap loads respect divergent phi predecessors" begin
+    source = """
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint GLCompute %main "main" %local %heaps
+        OpExecutionMode %main LocalSize 64 1 1
+        OpName %heaps "heaps"
+        OpDecorate %local BuiltIn LocalInvocationIndex
+        OpDecorate %heaps DescriptorSet 0
+        OpDecorate %heaps Binding 1
+        OpDecorate %words ArrayStride 4
+        OpDecorate %block Block
+        OpMemberDecorate %block 0 Offset 0
+        %void = OpTypeVoid
+        %bool = OpTypeBool
+        %uint = OpTypeInt 32 0
+        %zero = OpConstant %uint 0
+        %two = OpConstant %uint 2
+        %fence = OpConstant %uint 264
+        %true = OpConstantTrue %bool
+        %false = OpConstantFalse %bool
+        %wordptr = OpTypePointer StorageBuffer %uint
+        %localptr = OpTypePointer Input %uint
+        %words = OpTypeRuntimeArray %uint
+        %block = OpTypeStruct %words
+        %heaparray = OpTypeArray %block %two
+        %heapptr = OpTypePointer StorageBuffer %heaparray
+        %local = OpVariable %localptr Input
+        %heaps = OpVariable %heapptr StorageBuffer
+        %function = OpTypeFunction %void
+        %main = OpFunction %void None %function
+        %entry = OpLabel
+        %index = OpLoad %uint %local
+        %first = OpIEqual %bool %index %zero
+        OpSelectionMerge %merge None
+        OpBranchConditional %first %left %right
+        %left = OpLabel
+        OpBranch %merge
+        %right = OpLabel
+        OpBranch %merge
+        %merge = OpLabel
+        %chosen = OpPhi %bool %true %left %false %right
+        OpSelectionMerge %sync None
+        OpBranchConditional %chosen %read %sync
+        %read = OpLabel
+        %ptr = OpAccessChain %wordptr %heaps %zero %zero %zero
+        %value = OpLoad %uint %ptr
+        %nonzero = OpINotEqual %bool %value %zero
+        OpSelectionMerge %join None
+        OpBranchConditional %nonzero %write %join
+        %write = OpLabel
+        OpStore %ptr %zero
+        OpBranch %join
+        %join = OpLabel
+        OpBranch %sync
+        %sync = OpLabel
+        OpControlBarrier %two %two %fence
+        OpReturn
+        OpFunctionEnd
+        """
+    assemble = Lava.SPIRV_Tools_jll.spirv_as()
+    bytes = read(pipeline(`$assemble -o - -`; stdin=IOBuffer(source)))
+    wgsl = Lava.spirv_to_wgsl(reinterpret(UInt32, bytes); heaps = 2)
+    @test occursin("workgroupBarrier();", wgsl)
+    @test !occursin("workgroupUniformLoad(", wgsl)
+end

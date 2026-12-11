@@ -73,6 +73,8 @@ mutable struct GfxIOState
     position_var_id::Union{Nothing, UInt32}
     # PointSize output variable
     point_size_var_id::Union{Nothing, UInt32}
+    # FragDepth output variable; a fragment stage that has one is `DepthReplacing`
+    frag_depth_var_id::Union{Nothing, UInt32}
     # TessLevelOuter/Inner output variables
     tess_outer_var_id::Union{Nothing, UInt32}
     tess_inner_var_id::Union{Nothing, UInt32}
@@ -107,7 +109,7 @@ GfxIOState() = GfxIOState(
     Dict{UInt32, Tuple{UInt32, Symbol}}(),
     nothing,
     0,
-    nothing, nothing, nothing, nothing,
+    nothing, nothing, nothing, nothing, nothing,
     nothing, nothing, 0, 0, 0, UInt32(0),
     Dict{UInt32, Tuple{UInt32, Symbol}}(),
     Dict{UInt32, Tuple{UInt32, Symbol}}(),
@@ -205,6 +207,7 @@ function emit_spirv_from_llvm_gfx(llvm_mod::LLVM.Module, entry_name::String,
     gfx_io.geom_position_input_var_id !== nothing && push!(interface_ids, gfx_io.geom_position_input_var_id)
     gfx_io.position_var_id !== nothing && push!(interface_ids, gfx_io.position_var_id)
     gfx_io.point_size_var_id !== nothing && push!(interface_ids, gfx_io.point_size_var_id)
+    gfx_io.frag_depth_var_id !== nothing && push!(interface_ids, gfx_io.frag_depth_var_id)
     gfx_io.tess_outer_var_id !== nothing && push!(interface_ids, gfx_io.tess_outer_var_id)
     gfx_io.tess_inner_var_id !== nothing && push!(interface_ids, gfx_io.tess_inner_var_id)
     gfx_io.mesh_vertices_var_id !== nothing && push!(interface_ids, gfx_io.mesh_vertices_var_id)
@@ -238,7 +241,8 @@ function emit_spirv_from_llvm_gfx(llvm_mod::LLVM.Module, entry_name::String,
     emit_entry_point!(spirv_mod, stage_info.exec_model, func_id, "main", interface_ids)
 
     # Execution modes (stage-dependent)
-    emit_gfx_execution_modes!(spirv_mod, func_id, stage, config)
+    emit_gfx_execution_modes!(spirv_mod, func_id, stage, config;
+                              depth_replacing = gfx_io.frag_depth_var_id !== nothing)
 
     emit_name!(spirv_mod, func_id, entry_name)
 
@@ -251,9 +255,11 @@ end
 # ── Execution Modes ──
 
 function emit_gfx_execution_modes!(mod::SPIRVModule, func_id::UInt32,
-                                      stage::Symbol, config)
+                                      stage::Symbol, config; depth_replacing::Bool = false)
     if stage == :fragment
         emit_execution_mode!(mod, func_id, ExecMode.OriginUpperLeft)
+        # Required of a fragment stage that writes FragDepth.
+        depth_replacing && emit_execution_mode!(mod, func_id, ExecMode.DepthReplacing)
     elseif stage == :geometry && config !== nothing
         # Input topology
         input_mode = geometry_input_mode(config.input_topology)
@@ -369,6 +375,8 @@ function gfx_prescan_io!(state::SPIRVEmitterState, gfx_io::GfxIOState,
                 gfx_ensure_position_var!(state, gfx_io, stage)
             elseif fn_name == "_lava_gfx_set_point_size"
                 gfx_ensure_point_size_var!(state, gfx_io, stage)
+            elseif fn_name == "_lava_gfx_set_frag_depth"
+                gfx_ensure_frag_depth_var!(state, gfx_io, stage)
             elseif startswith(fn_name, "_lava_gfx_output_")
                 loc = extract_constant_u32(inst.operands[1])
                 is_flat = contains(fn_name, "_flat_")
@@ -486,6 +494,19 @@ function gfx_ensure_point_size_var!(state::SPIRVEmitterState, gfx_io::GfxIOState
     emit_decorate!(mod, var_id, Dec.BuiltIn, BuiltIn.PointSize)
     emit_name!(mod, var_id, "gl_PointSize")
     gfx_io.point_size_var_id = var_id
+end
+
+function gfx_ensure_frag_depth_var!(state::SPIRVEmitterState, gfx_io::GfxIOState, stage::Symbol)
+    gfx_io.frag_depth_var_id !== nothing && return
+    stage === :fragment || error("`set_frag_depth!` writes a fragment's depth; the $stage stage has none")
+    mod = state.mod
+    f32_ty = emit_type_float!(mod, UInt32(32))
+    ptr_ty = map_pointer_type!(state.type_ctx, f32_ty, SC.Output)
+    var_id = fresh_id!(mod)
+    encode_instruction!(mod.global_vars, Op.OpVariable, ptr_ty, var_id, SC.Output)
+    emit_decorate!(mod, var_id, Dec.BuiltIn, BuiltIn.FragDepth)
+    emit_name!(mod, var_id, "gl_FragDepth")
+    gfx_io.frag_depth_var_id = var_id
 end
 
 function gfx_ensure_output_var!(state::SPIRVEmitterState, gfx_io::GfxIOState,
@@ -965,6 +986,13 @@ function emit_gfx_set_point_size!(state::SPIRVEmitterState, inst::LLVM.CallInst)
     var_id = gfx_io.point_size_var_id
     val_id = get_value_id!(state, inst.operands[1])
     encode_instruction!(mod.functions, Op.OpStore, var_id, val_id)
+end
+
+function emit_gfx_set_frag_depth!(state::SPIRVEmitterState, inst::LLVM.CallInst)
+    mod = state.mod
+    gfx_io = state.gfx_io::GfxIOState
+    val_id = get_value_id!(state, inst.operands[1])
+    encode_instruction!(mod.functions, Op.OpStore, gfx_io.frag_depth_var_id, val_id)
 end
 
 function emit_gfx_output_vec4!(state::SPIRVEmitterState, inst::LLVM.CallInst)

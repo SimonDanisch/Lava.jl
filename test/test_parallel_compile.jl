@@ -59,6 +59,30 @@ parcompile_types(K) = Tuple{LavaDeviceArray{Float32,1}, LavaDeviceArray{Float32,
     end
 end
 
+# Each validated kernel was renamed over `lava_last.spv` in the temp directory, one
+# path for every compile: on Windows a rename onto a file another thread is renaming
+# onto fails ("permission denied (EACCES)" in the testset above), and elsewhere the
+# "last" kernel was any of them. A compile writes nothing in common with another now:
+# a valid kernel leaves no file, and one that fails validation leaves its own.
+@testset "compiles write no file in common" begin
+    dir = mktempdir()
+    withenv("LAVA_DEBUG_DIR" => dir) do
+        jobs = [Lava.lava_kernel_job(parcompile_kernel!, parcompile_types(K); workgroup_size = (64, 1, 1))
+                for K in 21:28]
+        @test all(k -> !isempty(k.spirv_bytes), fetch.([Threads.@spawn Lava.compile_or_lookup(job) for job in jobs]))
+        @test isempty(readdir(dir))
+        invalid = [UInt8[0xde, 0xad, 0xbe, 0xef, k] for k in 1:2]
+        paths = map(invalid) do bytes
+            e = @test_throws ErrorException Lava.validate_spirv(bytes, "", Dict{UInt32,Tuple{String,Int}}())
+            m = match(r"SPIR-V bin:\s+(\S+)", e.value.msg)
+            m === nothing ? "" : String(m[1])
+        end
+        @test allunique(paths)
+        @test all(isfile, paths) && read.(paths) == invalid
+    end
+    rm(dir; recursive = true)
+end
+
 # Kernels with callees in common, inferred on several threads at once, came out less
 # precise: on the docs build a shading kernel had dynamic dispatches it does not have
 # inferred alone, cached for the rest of the session. Inference holds

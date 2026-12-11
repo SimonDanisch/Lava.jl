@@ -38,7 +38,42 @@ function bl_negative_constant!(out, x)
     return nothing
 end
 
+function bl_clamp01!(out, x)
+    i = Int(KernelInterface.get_global_id().x)
+    @inbounds out[i] = clamp(x[i], zero(eltype(x)), one(eltype(x)))
+    return nothing
+end
+
+function bl_clamp_int!(out, x)
+    i = Int(KernelInterface.get_global_id().x)
+    @inbounds out[i] = clamp(x[i], 0, 1)
+    return nothing
+end
+
+function bl_clamp!(out, x, lo, hi)
+    i = Int(KernelInterface.get_global_id().x)
+    @inbounds out[i] = clamp(x[i], lo[i], hi[i])
+    return nothing
+end
+
+function bl_clamp_fast!(out, x, lo, hi)
+    i = Int(KernelInterface.get_global_id().x)
+    @inbounds out[i] = @fastmath min(max(x[i], lo[i]), hi[i])
+    return nothing
+end
+
 ext(disasm, name) = occursin(Regex("OpExtInst %\\w+ %\\w+ $name "), disasm)
+
+"""
+The `OpSelect`s choosing between an operand of the float comparison that is their
+condition and something else: what a driver that may assume no NaN and ignore the sign
+of a zero can make its min or max instruction.
+"""
+function minmax_selects(d::AbstractString)
+    compares = Dict(m[1] => (m[2], m[3]) for m in eachmatch(r"(%\w+) = OpF(?:Ord|Unord)\w+ %\w+ (%\w+) (%\w+)", d))
+    return [m.match for m in eachmatch(r"OpSelect %\w+ (%\w+) (%\w+) (%\w+)", d)
+            if haskey(compares, m[1]) && !isdisjoint(compares[m[1]], (m[2], m[3]))]
+end
 
 @testset "round is RoundEven" begin
     # Julia's `round` breaks ties to even; GLSL.std.450 Round breaks them in a direction
@@ -52,36 +87,31 @@ end
     d, _ = compile_and_disasm(bl_min!, BLF32)
     @test ext(d, "NMin")
     @test occursin("OpIsNan", d)   # a NaN operand gives NaN
+    @test isempty(minmax_selects(d))
     f, _ = compile_and_disasm(bl_min_fast!, BLF32)
     @test ext(f, "NMin")
     @test !occursin("OpIsNan", f)
 end
 
-function bl_clamp!(out, x)
-    i = Int(KernelInterface.get_global_id().x)
-    @inbounds out[i] = clamp(x[i], 0f0, 1f0)
-    return nothing
-end
-
-function bl_clamp_bounds!(out, x, lo, hi)
-    i = Int(KernelInterface.get_global_id().x)
-    @inbounds out[i] = clamp(x[i], lo[i], hi[i])
-    return nothing
-end
-
-@testset "clamp compares integer order keys" begin
-    function check_clamp(d)
-        @test occursin("OpIsNan", d)
-        @test !occursin(r"OpF(?:Ord|Unord)\w+", d)
-        @test !any(op -> ext(d, op), ("FClamp", "NClamp", "FMin", "FMax", "NMin", "NMax"))
-    end
-
-    d, _ = compile_and_disasm(bl_clamp!, BLF32)
-    check_clamp(d)
+# Base's `clamp` keeps a NaN `x` and the sign of a zero `x` between the bounds. As two
+# float comparisons each choosing between its own operands, NVIDIA (RTX 3070 Laptop,
+# driver 621.47) made it its min and max: NaN came back as 0 and -0.0 as 0.0. The
+# values are checked on devices by Mantle's `test_math_intrinsics.jl`.
+@testset "clamp is Julia's, @fastmath min(max) is NMax and NMin" begin
     for T in (Float16, Float32, Float64)
         A = Lava.LavaDeviceArray{T,1}
-        d, _ = compile_and_disasm(bl_clamp_bounds!, NTuple{4,A})
-        check_clamp(d)
+        for (f, tt) in ((bl_clamp01!, Tuple{A, A}), (bl_clamp_int!, Tuple{A, A}), (bl_clamp!, Tuple{A, A, A, A}))
+            d, _ = compile_and_disasm(f, tt)
+            @test isempty(minmax_selects(d))
+            @test occursin("OpIsNan", d)
+            if f !== bl_clamp_int!
+                @test !occursin(r"OpF(?:Ord|Unord)\w+", d)
+            end
+            @test !any(op -> ext(d, op), ("FClamp", "NClamp", "FMin", "FMax", "NMin", "NMax"))
+        end
+        f, _ = compile_and_disasm(bl_clamp_fast!, Tuple{A, A, A, A})
+        @test ext(f, "NMax") && ext(f, "NMin")
+        @test !occursin("OpIsNan", f)
     end
 end
 

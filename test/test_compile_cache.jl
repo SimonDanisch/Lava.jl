@@ -68,6 +68,15 @@ function cc_optimization!(out)
     return nothing
 end
 
+Base.Experimental.@MethodTable cc_overlay
+cc_overlay_arg(x::Int32) = x
+
+function cc_overlay_instance(increment::Int32)
+    @eval Base.Experimental.@overlay cc_overlay cc_overlay_arg(x::Int32) = x + $increment
+    view = Core.Compiler.OverlayMethodTable(Base.get_world_counter(), cc_overlay)
+    return GPUCompiler.methodinstance(typeof(cc_overlay_arg), Tuple{Int32}, view)
+end
+
 cc_lookup() = Lava.compile_or_lookup(Lava.lava_kernel_job(cc_kernel!, CC_TT; workgroup_size = (64, 1, 1)))
 
 function cc_source_locations_ir(line)
@@ -476,6 +485,38 @@ end
                 cc_await_stored()
             end
             @test Lava.llvm_compile_stats() == (; hits = initial.hits + 1, misses = initial.misses)
+        end
+    end
+
+    @testset "optimized modules rebind overlay methods" begin
+        if isdefined(Lava, :IRKeyState)
+            GPUCompiler.JuliaContext() do _
+                Lava.reset_compile_stats!()
+                initial = nothing
+                previous = nothing
+                for (i, increment) in enumerate(Int32[1, 1, 2])
+                    value = cc_overlay_instance(increment)
+                    job = Lava.lava_kernel_job(cc_optimization!, CC_TT; workgroup_size = (64, 1, 1))
+                    @test value !== previous
+                    @test isdefined(value.def, :external_mt)
+                    previous = value
+                    name = "overlay_slot_$i"
+                    ir = "@$name = global i64 0\ndefine i64 @main() {\n %x = load i64, ptr @$name\n" *
+                         " %y = add i64 %x, $(Int(CC_FACTOR))\n ret i64 %y\n}"
+                    mod = parse(LLVM.Module, ir)
+                    target = GPUCompiler.JuliaValueRef(value)
+                    relocs = GPUCompiler.Relocations([GPUCompiler.Relocation(GPUCompiler.SlotSite, name, 0, target)])
+                    GPUCompiler.optimize!(job, mod, relocs)
+                    LLVM.verify(mod)
+                    @test only(relocs.records).name == name
+                    @test only(relocs.records).target.value === value
+                    i == 1 && (initial = Lava.llvm_compile_stats())
+                    LLVM.dispose(mod)
+                    cc_await_stored()
+                end
+                @test initial.hits + initial.misses == 1
+                @test Lava.llvm_compile_stats() == (; hits = initial.hits + 1, misses = initial.misses + 1)
+            end
         end
     end
 

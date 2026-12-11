@@ -19,7 +19,7 @@ What had to be untangled before the move was possible, each of which would put a
   * `DeviceCaps` was written twice, field for field, in Lava and in Mantle, and
     bridged by a POSITIONAL copy — both definitions carried a comment warning
     that a field inserted anywhere but the end would misalign it silently. It is
-    the vocabulary's now (`vocabulary/caps.jl`), and `caps` is one function with
+    the vocabulary's now (the `Shaders` package), and `caps` is one function with
     a method on each side.
   * The emitter read `VK_CONTEXT_REF[]` for two booleans (SER, ray-query). It
     reads `TargetFeatures` now, which the runtime pushes from `bind_context!`.
@@ -44,10 +44,6 @@ const LAVA_SOURCES = [
     "graphics/types.jl",
     "runtime/errors.jl",
     "runtime/intrinsics.jl",
-    # the device vocabulary, which every backend implements
-    "vocabulary/vocabulary.jl", "vocabulary/matrix.jl", "vocabulary/caps.jl",
-    "vocabulary/coopmat.jl", "vocabulary/tensor.jl", "vocabulary/topology.jl",
-    "vocabulary/graphics.jl", "vocabulary/mesh.jl",
     "compiler/phase_timer.jl", "compiler/target.jl", "compiler/entry_wrapper.jl",
     "compiler/compilation.jl", "compiler/target_features.jl", "compiler/cache.jl",
     "compiler/frozen_world.jl", "compiler/function_cache.jl", "compiler/optimization_cache.jl",
@@ -57,6 +53,7 @@ const LAVA_SOURCES = [
     "compiler/spirv/rayquery.jl",
     "compiler/spirv/coopmat.jl", "compiler/spirv/graphics.jl", "compiler/spirv/webgpu.jl",
     "compiler/wgsl/spirv.jl", "compiler/wgsl/printer.jl", "compiler/wgsl/module.jl",
+    "compiler/wgsl/heap_reads.jl", "compiler/wgsl/matrix.jl",
     "compiler/passes/type_stride_geps.jl",
     "compiler/passes/lift_geps.jl", "compiler/passes/retype_allocas.jl",
     "compiler/passes/cfg_utils.jl", "compiler/passes/structurize_cfg.jl",
@@ -64,13 +61,14 @@ const LAVA_SOURCES = [
     "compiler/passes/exact_narrowing.jl", "compiler/passes/wide_division.jl",
     "compiler/passes/odd_integers.jl", "compiler/passes/private_arguments.jl",
     "compiler/passes/readonly_loads.jl", "compiler/passes/argument_merges.jl",
-    "compiler/passes/pointer_phis.jl", "compiler/passes/union_returns.jl",
+    "compiler/passes/pointer_phis.jl", "compiler/passes/bounded_stores.jl",
+    "compiler/passes/union_returns.jl",
     "device/math.jl", "device/math_f64.jl", "device/quirks.jl",
     "device/ray_query_intrinsics.jl", "device/gfx_intrinsics.jl", "device/printf.jl",
     "device/atomics.jl", "device/subgroup.jl",
     "device/coopmat_intrinsics.jl", "device/tensor_intrinsics.jl",
     "device/kernelinterface.jl", "device/heap.jl", "device/unionarrays.jl", "device/devicearray.jl",
-    "device/constarray.jl",
+    "device/constarray.jl", "device/bounded_memory.jl",
     "device/sharedmemory.jl", "device/ndrange.jl",
 ]
 

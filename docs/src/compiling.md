@@ -12,7 +12,7 @@ Compiles `f` for the argument types `tt` (a `Tuple` type) into one SPIR-V module
 * `stage` is `:compute`, `:vertex`, `:fragment`, `:geometry`, `:tess_control`,
   `:tess_eval`, `:task` or `:mesh`.
 * `workgroup_size` is the compute stage's `LocalSize`. It is part of the module.
-* `config` carries a stage's configuration: a [`GeometryConfig`](@ref) for a geometry
+* `config` carries a stage's configuration: a `Shaders.GeometryConfig` for a geometry
   stage, a [`TessConfig`](@ref) for tessellation, a `MeshConfig` for a mesh stage.
 * `validate` runs `spirv-val` on the result.
 

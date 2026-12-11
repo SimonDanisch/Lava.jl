@@ -138,18 +138,28 @@ using GPUCompiler, LLVM
         @test cache_size > 0          # the memo was populated, not bypassed
     end
 
+    # The children are the tools `lava_run` waits on, which every platform has:
+    # `true`, `false` and `sleep` are not commands on Windows. A child that exits at
+    # once is `spirv-val --version`, a failing one `spirv-val` on a file that does
+    # not exist, and a slow one Julia sleeping.
+    spirv_val = Lava.SPIRV_Tools_jll.spirv_val()
+    quick = pipeline(`$spirv_val --version`; stdout = devnull)
+    julia = `$(Base.julia_cmd()) --startup-file=no`
+
     @testset "lava_run reports exit status correctly" begin
-        ok = Lava.lava_run(`true`; label = "test-true")
+        ok = Lava.lava_run(quick; label = "test-quick")
         @test process_exited(ok)
         @test ok.exitcode == 0
 
-        bad = Lava.lava_run(`false`; label = "test-false")
+        missing_file = joinpath(mktempdir(), "missing.spv")
+        bad = Lava.lava_run(pipeline(`$spirv_val $missing_file`; stdout = devnull, stderr = devnull);
+                            label = "test-failing")
         @test process_exited(bad)
         @test bad.exitcode != 0
 
         # A child slower than the initial spin must still be waited for, not
         # abandoned — the backoff has to keep polling, not give up.
-        slow = Lava.lava_run(`sleep 0.3`; label = "test-slow")
+        slow = Lava.lava_run(`$julia -e "sleep(0.3)"`; label = "test-slow")
         @test process_exited(slow)
         @test slow.exitcode == 0
     end
@@ -160,8 +170,8 @@ using GPUCompiler, LLVM
         # of the same child, so what is asserted is the WAIT, not the spawn: a
         # process start alone is 15-20 ms on Windows (measured 17 ms on LapWin,
         # 2026-10-07), which an absolute 4 ms bound read as this regression.
-        base = minimum(@elapsed(run(`true`)) for _ in 1:15)
-        best = minimum(@elapsed(Lava.lava_run(`true`; label = "test-fast")) for _ in 1:15)
+        base = minimum(@elapsed(run(quick)) for _ in 1:15)
+        best = minimum(@elapsed(Lava.lava_run(quick; label = "test-fast")) for _ in 1:15)
         @test best - base < 0.004
     end
 end

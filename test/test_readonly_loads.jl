@@ -5,7 +5,8 @@
 # Mantle's access walk and so a second inference of the whole kernel. Pinned here: a
 # flag marks the uniform loads and leaves the per-invocation ones alone, through an
 # argument passed by value or by reference; every piece of a load read in pieces gets the
-# same access; and a kernel that writes a flagged argument does not compile.
+# same access; a kernel that writes a flagged argument does not compile; and no load of
+# memory the kernel may write is marked, whatever the flags say.
 #
 # Device-free, like the rest of this suite.
 
@@ -56,6 +57,83 @@ function rl_bytes!(out, a)
     i = Int(Lava.lava_global_invocation_id_x()) + 1
     # An Int32 at a byte offset, loaded at alignment 1: the emitter reads it byte by byte.
     i <= length(out) && (@inbounds out[i] = unsafe_load(Ptr{Int32}(pointer(a, 2))))
+    return nothing
+end
+
+# Writes the flags cannot see. Mantle's access walk follows what a kernel does through its
+# arguments, not through an array handle it loads from device memory, and its alias check
+# compares arguments: below, `table[1]` is a handle to `x`, so the kernel writes `x` while
+# the launch flags `table` and `x` read-only (0b110), and `x[1]` is one address for every
+# invocation.
+function rl_handle_write!(out, table, x)
+    i = Int(Lava.lava_global_invocation_id_x()) + 1
+    if i == 1
+        inner = @inbounds table[1]
+        @inbounds inner[1] = 5f0
+        @inbounds out[1] = x[1]
+    end
+    return nothing
+end
+
+function rl_handle_atomic!(out, table, x)
+    i = Int(Lava.lava_global_invocation_id_x()) + 1
+    inner = @inbounds table[1]
+    Lava.Atomix.@atomic inner[1] += UInt32(1)
+    i <= length(out) && (@inbounds out[i] = x[1])
+    return nothing
+end
+
+# `Shaders.bounded_store!` is a call until after this pass, and writes all the same.
+function rl_bounded_write!(out, a)
+    i = Int(Lava.lava_global_invocation_id_x()) + 1
+    i <= length(out) && (@inbounds out[i] = a[1])
+    Lava.Shaders.bounded_store!(pointer(a), UInt32(4 * (i - 1)), UInt32(4 * length(a)), 2f0)
+    return nothing
+end
+
+# A byte offset a read-only argument holds, added as a number to the address of the array
+# the kernel writes: the load reads the written array.
+struct RLOffset{A}
+    a::A
+    offset::Int
+end
+function rl_offset_into_written!(out, p)
+    i = Int(Lava.lava_global_invocation_id_x()) + 1
+    v = unsafe_load(Ptr{Float32}(UInt(pointer(out)) + UInt(p.offset)))
+    i <= length(out) && (@inbounds out[i] = v + p.a[i])
+    return nothing
+end
+
+# Reads one element of the array it writes, the same in every invocation.
+function rl_add_last!(x)
+    i = Int(Lava.lava_global_invocation_id_x()) + 1
+    i < length(x) && (@inbounds x[i] += x[length(x)])
+    return nothing
+end
+
+# A kernel that can throw (an `InexactError` on its argument): the store that raises the
+# exception flag lands apart from every argument.
+function rl_throwing!(out, a)
+    i = Int(Lava.lava_global_invocation_id_x()) + 1
+    k = Int32(round(Int, a[i]))
+    @inbounds out[i] = a[k] + a[1]
+    return nothing
+end
+
+# Writes to its workgroup's memory and to a private array at a run-time index, which keeps
+# its alloca: apart from every argument too.
+function rl_own_memory!(out, a)
+    i = Int(Lava.lava_global_invocation_id_x()) + 1
+    lid = Int(Lava.lava_local_invocation_id_x()) + 1
+    shared = Lava.LavaSharedArray{Float32}(Lava.lava_alloc_shared(Float32, Val(64)), 64)
+    @inbounds shared[lid] = a[i]
+    s = Lava.StaticArrays.MVector{4,Float32}(undef)
+    for j in 1:4
+        @inbounds s[j] = Float32(j)
+    end
+    @inbounds s[mod1(i, 4)] = a[i]
+    Lava.lava_workgroup_barrier()
+    @inbounds out[i] = shared[65 - lid] + s[mod1(i + 1, 4)] + a[1]
     return nothing
 end
 
@@ -113,5 +191,23 @@ nonwritable(kernel, type = "float") = loads(kernel, type).nonwritable
     @testset "a kernel that writes a flagged argument does not compile" begin
         @test_throws "marks read-only" compiled(rl_write!, Tuple{D,D}; readonly = 0b10)
         @test nonwritable(compiled(rl_write!, Tuple{D,D}; readonly = 0b01)) > 0
+        @test_throws "marks read-only" compiled(rl_bounded_write!, Tuple{D,D}; readonly = 0b10)
+    end
+
+    @testset "a written buffer is never NonWritable" begin
+        # Written through a handle loaded from device memory: a store and an atomic.
+        @test nonwritable(compiled(rl_handle_write!, Tuple{D,Lava.LavaDeviceArray{D,1},D}; readonly = 0b110)) == 0
+        U = Lava.LavaDeviceArray{UInt32,1}
+        @test nonwritable(compiled(rl_handle_atomic!, Tuple{U,Lava.LavaDeviceArray{U,1},U}; readonly = 0b110), "uint") == 0
+        # Read at an offset a read-only argument holds; unaligned, so in bytes.
+        @test loads(compiled(rl_offset_into_written!, Tuple{D,RLOffset{D}}; readonly = 0b10), "uchar").nonwritable == 0
+        # Nothing flagged: uniform reads of the array the kernel writes, and of one it only reads.
+        @test nonwritable(compiled(rl_add_last!, Tuple{D})) == 0
+        @test nonwritable(compiled(rl_throwing!, Tuple{D,D})) == 0
+    end
+
+    @testset "the exception flag and the kernel's own memory are apart from the arguments" begin
+        @test nonwritable(compiled(rl_throwing!, Tuple{D,D}; readonly = 0b10)) > 0
+        @test nonwritable(compiled(rl_own_memory!, Tuple{D,D}; readonly = 0b10)) > 0
     end
 end

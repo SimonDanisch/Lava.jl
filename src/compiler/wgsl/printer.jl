@@ -46,6 +46,9 @@ mutable struct WGSLPrinter
     uniformloads::Set{UInt32}           # heap loads read through `workgroupUniformLoad`
     outputs::Vector{String}             # fields of the graphics entry point's result
     flip_position::UInt32              # vertex position variable when its Y must be mirrored
+    matrix_arrays::Dict{Tuple{UInt32,Int},UInt32} # (workgroup variable, field) -> component type
+    matrix_offsets::Dict{UInt32,Tuple{Tuple{UInt32,Int},String}} # pointer -> (array, scalar offset)
+    heap_read_runs::Dict{UInt32,Tuple{UInt32,Int,Int}} # load -> (first load, width, lane)
 end
 
 struct WGSLError <: Exception
@@ -279,9 +282,19 @@ function emit!(p::WGSLPrinter, inst::SpvInst)
             p.refs[id] = p.builtins[ptr]
         elseif spvtype(p, operand(inst, 1)) isa SpvSampledImage
             p.refs[id] = reference(p, ptr)
+        elseif haskey(p.matrix_offsets, ptr)
+            root, offset = p.matrix_offsets[ptr]
+            assign!(p, id, matrix_memory_load(p, root, offset, pointee(p, ptr)))
         elseif id in p.uniformloads
             line!(p, "if (local_invocation_index == 0u) { lava_uload$id = $(heapcall(p, "load", ptr)); }")
             assign!(p, id, "workgroupUniformLoad(&lava_uload$id)")
+        elseif haskey(p.heap_read_runs, id)
+            first, width, lane = p.heap_read_runs[id]
+            vec = "lava_heap_words$first"
+            if lane == 0
+                line!(p, "let $vec = $(heapcall(p, "load$width", ptr));")
+            end
+            assign!(p, id, "$vec[$(lane)u]")
         elseif haskey(p.heapwords, ptr)
             assign!(p, id, heapcall(p, "load", ptr))
         else
@@ -290,7 +303,10 @@ function emit!(p::WGSLPrinter, inst::SpvInst)
     elseif op == 62                                   # OpStore
         ptr, v = operand(inst, 1), value(p, operand(inst, 2))
         ptr == p.flip_position && (v = "vec4<f32>(($v).x, -($v).y, ($v).z, ($v).w)")
-        if haskey(p.heapwords, ptr)
+        if haskey(p.matrix_offsets, ptr)
+            root, offset = p.matrix_offsets[ptr]
+            matrix_memory_store!(p, root, offset, pointee(p, ptr), v)
+        elseif haskey(p.heapwords, ptr)
             if executionmodel(p) == ExecModel.GLCompute
                 line!(p, heapcall(p, "store", ptr, v) * ";")
             elseif p.heapwords[ptr] == ("0u", "0u") && v == "1u"
@@ -303,7 +319,8 @@ function emit!(p::WGSLPrinter, inst::SpvInst)
         end
     elseif op in (65, 66)                             # OpAccessChain, OpInBoundsAccessChain
         id, base = operand(inst, 2), operand(inst, 3)
-        if base == p.heaparray
+        if matrix_address!(p, id, base, inst.operands[4:end])
+        elseif base == p.heaparray
             heapword!(p, inst)
         else
             p.refs[id] = accesschain(p, base, inst.operands[4:end])
@@ -315,7 +332,11 @@ function emit!(p::WGSLPrinter, inst::SpvInst)
         pointercast!(p, inst)
     elseif op == 83                                   # OpCopyObject
         id, x = operand(inst, 2), operand(inst, 3)
-        haskey(p.refs, x) ? (p.refs[id] = p.refs[x]) : assign!(p, id, value(p, x))
+        if haskey(p.matrix_offsets, x)
+            p.matrix_offsets[id] = p.matrix_offsets[x]
+        else
+            haskey(p.refs, x) ? (p.refs[id] = p.refs[x]) : assign!(p, id, value(p, x))
+        end
     elseif op == 1                                    # OpUndef: printed as a zero value
     elseif haskey(WGSL_BINARY, op) || haskey(WGSL_SIGNED, op)
         binary!(p, inst)
@@ -378,6 +399,8 @@ function emit!(p::WGSLPrinter, inst::SpvInst)
     elseif op == 4451
         a, b = value(p, operand(inst, 3)), value(p, operand(inst, 4))
         assign!(p, operand(inst, 2), "dot4U8Packed($a, $b)")
+    elseif op in (4457, 4458, 4459)
+        emit_cooperative_matrix!(p, inst)
     else
         refuse("SPIR-V opcode $(op) is not supported yet")
     end
@@ -624,7 +647,14 @@ function subgroup!(p::WGSLPrinter, inst::SpvInst)
     if op == 333
         assign!(p, id, "subgroupElect()")
     elseif op == 334 || op == 335
-        assign!(p, id, "$(op == 334 ? "subgroupAll" : "subgroupAny")($(arg(4)))")
+        vote = "$(op == 334 ? "subgroupAll" : "subgroupAny")($(arg(4)))"
+        if id in p.uniformloads
+            line!(p, "let lava_vote$id = $vote;")
+            line!(p, "if (local_invocation_index == 0u) { lava_uload$id = select(0u, 1u, lava_vote$id); }")
+            assign!(p, id, "workgroupUniformLoad(&lava_uload$id) != 0u")
+        else
+            assign!(p, id, vote)
+        end
     elseif op == 337
         lane = operand(inst, 5)
         fn = haskey(p.m.constants, lane) ? "subgroupBroadcast" : "subgroupShuffle"
@@ -1050,14 +1080,17 @@ function uniformsource(p::WGSLPrinter, ptr::UInt32, args::UInt32)
 end
 
 """
-    uniformloads!(p, fn, params, globals)
+    uniformloads!(p, fn, params, globals; single_subgroup)
 
 Find the heap loads to read through `workgroupUniformLoad` (see above): in a
 kernel with a barrier, those with an address that is the same for every
 invocation, in a block every invocation reaches together, in the backward slice of
-a branch condition. Declares their workgroup variables and the builtin they need.
+a branch condition. When the entry point proves a workgroup is one subgroup,
+votes in those blocks also have one value for the whole workgroup. Broadcast
+them through shared memory so WGSL's workgroup-uniformity checker can see it.
 """
-function uniformloads!(p::WGSLPrinter, fn::SpvFunction, params::Vector{String}, globals::IOBuffer)
+function uniformloads!(p::WGSLPrinter, fn::SpvFunction, params::Vector{String}, globals::IOBuffer;
+                       single_subgroup = false)
     p.heaparray == 0 && return nothing
     any(b -> any(inst -> inst.opcode == 224, b.body), fn.blocks) || return nothing   # no barrier
     m = p.m
@@ -1069,15 +1102,16 @@ function uniformloads!(p::WGSLPrinter, fn::SpvFunction, params::Vector{String}, 
     end
     heapload(id) = haskey(m.results, id) && m.results[id].opcode == 61 &&
                    rootvariable(p, operand(m.results[id], 3)) == p.heaparray
+    uniformvote(id) = single_subgroup && haskey(m.results, id) && m.results[id].opcode in (334, 335)
+    candidate(id) = heapload(id) || uniformvote(id)
     slice = conditionslice(p, fn)
-    # Optimistic first: every heap load read uniformly. A load that is not (outside
-    # the slice, or in a block not reached together) stays non-uniform, which can
-    # make a later condition, and so later blocks, non-uniform: to a fixed point.
-    chosen = Set{UInt32}(id for id in keys(m.results) if heapload(id))
+    # Start with every candidate in the branch slice. Rejecting a candidate can
+    # make later blocks divergent, so repeat until the set stops changing.
+    chosen = Set{UInt32}(id for id in slice if candidate(id))
     while true
-        nonuniform = nonuniformvalues(p, fn, args, id -> heapload(id) && !(id in chosen))
-        together = uniformblocks(fn, nonuniform)
-        next = Set{UInt32}(id for id in slice if heapload(id) && !(id in nonuniform) &&
+        nonuniform, together = nonuniformvalues(p, fn, args, id -> heapload(id) && !(id in chosen),
+                                               id -> id in chosen && uniformvote(id))
+        next = Set{UInt32}(id for id in chosen if !(id in nonuniform) &&
                            get(block, id, UInt32(0)) in together)
         next == chosen && break
         chosen = next
@@ -1088,6 +1122,23 @@ function uniformloads!(p::WGSLPrinter, fn::SpvFunction, params::Vector{String}, 
     for id in sort!(collect(p.uniformloads))
         println(globals, "var<workgroup> lava_uload$id: u32;")
     end
+    remove_redundant_workgroup_barriers!(p, fn)
+    return nothing
+end
+
+"""A workgroupUniformLoad already orders workgroup memory. Coalesce a local
+fence immediately after a value that the printer broadcasts with that builtin."""
+function remove_redundant_workgroup_barriers!(p::WGSLPrinter, fn::SpvFunction)
+    bits(inst, i) = (p.m.constants[operand(inst, i)]::SpvScalar).bits
+    for b in fn.blocks
+        synchronized = false
+        filter!(b.body) do inst
+            redundant = synchronized && inst.opcode == 224 && bits(inst, 1) == bits(inst, 2) == 2 &&
+                        bits(inst, 3) in (0x0108, 0x6108) # AcquireRelease | WorkgroupMemory, with optional visibility flags.
+            synchronized = inst.opcode in (61, 334, 335) && operand(inst, 2) in p.uniformloads
+            return !redundant
+        end
+    end
     return nothing
 end
 
@@ -1096,25 +1147,39 @@ The values not the same for every invocation: from their sources (invocation ids
 loads but those of uniform builtins, the arguments and the heap, atomics, subgroup
 operations, and the heap loads `notuniform(id)` names) forward to a fixed point.
 """
-function nonuniformvalues(p::WGSLPrinter, fn::SpvFunction, args::UInt32, notuniform)
+function nonuniformvalues(p::WGSLPrinter, fn::SpvFunction, args::UInt32, notuniform, isuniform)
     insts = [inst for b in fn.blocks for inst in Iterators.flatten((b.phis, b.body))
              if inst.opcode in SPV_TYPED_RESULT]
     nonuniform = Set{UInt32}()
-    changed = true
-    while changed
-        changed = false
-        for inst in insts
-            id = operand(inst, 2)
+    while true
+        while true
+            before = length(nonuniform)
+            for inst in insts
+                id = operand(inst, 2)
+                (id in nonuniform || isuniform(id)) && continue
+                source = (inst.opcode == 61 && (!uniformsource(p, operand(inst, 3), args) || notuniform(id))) ||
+                         227 <= inst.opcode <= 242 || 333 <= inst.opcode <= 366 || inst.opcode == 4431
+                if source || any(x -> x in nonuniform, @view inst.operands[3:end])
+                    push!(nonuniform, id)
+                end
+            end
+            length(nonuniform) == before && break
+        end
+        together = uniformblocks(fn, nonuniform)
+        before = length(nonuniform)
+        for b in fn.blocks, phi in b.phis
+            id = operand(phi, 2)
             id in nonuniform && continue
-            source = (inst.opcode == 61 && (!uniformsource(p, operand(inst, 3), args) || notuniform(id))) ||
-                     227 <= inst.opcode <= 242 || 333 <= inst.opcode <= 366 || inst.opcode == 4431
-            if source || any(x -> x in nonuniform, @view inst.operands[3:end])
+            values = @view phi.operands[3:2:end]
+            predecessors = @view phi.operands[4:2:end]
+            # A lane can select a different incoming value even when each
+            # incoming value is uniform in its own predecessor.
+            if !allequal(values) && any(l -> l ∉ together, predecessors)
                 push!(nonuniform, id)
-                changed = true
             end
         end
+        length(nonuniform) == before && return nonuniform, together
     end
-    return nonuniform
 end
 
 """The blocks a block's terminator may branch to."""
@@ -1249,12 +1314,28 @@ function declareheaps!(p::WGSLPrinter, id::UInt32, set::UInt32, binding::UInt32)
     return nothing
 end
 
-"""
-The body of a heap function: `stmt(k)` for heap `k`, chosen by the parameter `h`.
-The last heap is the default, so a function with a result returns on every path.
-"""
-function heapswitch(p::WGSLPrinter, stmt)
+"""The body of a heap function: `stmt(k)` for heap `k`, chosen by `h`.
+As in LLVM SelectionDAGBuilder's switch lowering, split larger ranges into a
+balanced decision tree. The highest leaf also covers the default case."""
+function heap_dispatch(p::WGSLPrinter, stmt)
     p.heaps == 1 && return "    $(stmt(0))\n"
+    if p.heaps > 3
+        out = IOBuffer()
+        function emit_range(lo, hi, indent)
+            if lo == hi
+                println(out, indent, stmt(lo))
+                return
+            end
+            mid = (lo + hi) ÷ 2
+            println(out, indent, "if (h <= $(mid)u) {")
+            emit_range(lo, mid, indent * "    ")
+            println(out, indent, "} else {")
+            emit_range(mid + 1, hi, indent * "    ")
+            println(out, indent, "}")
+        end
+        emit_range(0, p.heaps - 1, "    ")
+        return String(take!(out))
+    end
     cases = join(("        case $(k)u: { $(stmt(k)) }\n" for k in 0:p.heaps - 2), "")
     return "    switch h {\n$(cases)        default: { $(stmt(p.heaps - 1)) }\n    }\n"
 end
@@ -1266,22 +1347,28 @@ function heapfunctions(p::WGSLPrinter)
     for op in sort!(collect(p.heapops))
         if op == "load"
             print(out, "fn lava_heap_load(h: u32, w: u32) -> u32 {\n",
-                  heapswitch(p, k -> atomic ? "return atomicLoad(&lava_heap$k[w]);" : "return lava_heap$k[w];"), "}\n")
+                  heap_dispatch(p, k -> atomic ? "return atomicLoad(&lava_heap$k[w]);" : "return lava_heap$k[w];"), "}\n")
+        elseif op in ("load2", "load3", "load4")
+            width = parse(Int, op[end:end])
+            vector = "vec$width<u32>"
+            words(k) = join(("lava_heap$k[w + $(lane)u]" for lane in 0:(width - 1)), ", ")
+            print(out, "fn lava_heap_$op(h: u32, w: u32) -> $vector {\n",
+                  heap_dispatch(p, k -> "return $vector($(words(k)));"), "}\n")
         elseif op == "store"
             executionmodel(p) == ExecModel.GLCompute || refuse("graphics stages require read-only heaps")
             print(out, "fn lava_heap_store(h: u32, w: u32, v: u32) {\n",
-                  heapswitch(p, k -> atomic ? "atomicStore(&lava_heap$k[w], v);" : "lava_heap$k[w] = v;"), "}\n")
+                  heap_dispatch(p, k -> atomic ? "atomicStore(&lava_heap$k[w], v);" : "lava_heap$k[w] = v;"), "}\n")
         elseif op == "cas"
             # Keep the return outside the switch. WGSL validators must see a
             # value after the switch even when every arm retries in a loop.
             print(out, "fn lava_heap_cas(h: u32, w: u32, cmp: u32, v: u32) -> u32 {\n",
                   "    var old: u32;\n",
-                  heapswitch(p, k -> "loop { let r = atomicCompareExchangeWeak(&lava_heap$k[w], cmp, v); " *
+                  heap_dispatch(p, k -> "loop { let r = atomicCompareExchangeWeak(&lava_heap$k[w], cmp, v); " *
                                      "old = r.old_value; if (r.exchanged || old != cmp) { break; } }"),
                   "    return old;\n}\n")
         else
             print(out, "fn lava_heap_$(op)(h: u32, w: u32, v: u32) -> u32 {\n",
-                  heapswitch(p, k -> "return $(op)(&lava_heap$k[w], v);"), "}\n")
+                  heap_dispatch(p, k -> "return $(op)(&lava_heap$k[w], v);"), "}\n")
         end
     end
     return String(take!(out))
@@ -1314,6 +1401,10 @@ member, any depth), which is that element's reference.
 """
 function pointercast!(p::WGSLPrinter, inst::SpvInst)
     id, src = operand(inst, 2), operand(inst, 3)
+    if haskey(p.matrix_offsets, src)
+        p.matrix_offsets[id] = p.matrix_offsets[src]
+        return nothing
+    end
     want = (spvtype(p, operand(inst, 1))::SpvPointer).pointee
     haskey(p.heapwords, src) && refuse("a pointer cast of a heap word")
     expr, type = reference(p, src), pointee(p, src)
@@ -1338,3 +1429,6 @@ function wgsl_or_nothing(p::WGSLPrinter, type::UInt32)
     t isa Union{SpvPointer, SpvVoid, SpvFunctionType} && return nothing
     return wgsl(p, type)
 end
+
+include("matrix.jl")
+include("heap_reads.jl")

@@ -154,6 +154,11 @@ end
 Base.length(a::LavaSharedArray) = a.len
 Base.size(::LavaSharedArray{T, Dims}) where {T, Dims} = Dims
 Base.eltype(::LavaSharedArray{T}) where T = T
+# The workgroup pointer, as other device arrays have one. Portable kernels write one
+# component of a vector element through it: on a native backend's array,
+# `reinterpret(T, a)[i] = x` is Base's `ReinterpretArray`, which reads, modifies and
+# writes back the whole element.
+Base.pointer(a::LavaSharedArray) = a.ptr
 
 # `Atomix.@atomic h[i] += x` on `@localmem`: Atomix asks `referenceable(h)`, and
 # its own method takes an `AbstractArray`, which this is not. The reference is

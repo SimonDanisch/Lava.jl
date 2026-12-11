@@ -1389,9 +1389,9 @@ function fixup_negative_wg_constexprs!(mod::LLVM.Module)
         pointee_ty = gv.global_value_type
         pointee_ty isa LLVM.ArrayType || continue
 
-        # Only fix flat scalar arrays (from flatten_nested_workgroup_arrays!).
-        # Struct element arrays handle negative CEs correctly via PtrAccessChain
-        # with proper ArrayStride on the struct pointer type.
+        # Only fix flat scalar/vector arrays (from flatten_nested_workgroup_arrays!).
+        # Struct element arrays keep their negative CEs: the emitter records one as
+        # an array-element origin that the GEPs off it fold into.
         elem_ty = pointee_ty.element_type
         (elem_ty isa LLVM.StructType || elem_ty isa LLVM.ArrayType) && continue
 
@@ -1423,7 +1423,7 @@ function fixup_negative_wg_constexprs!(mod::LLVM.Module)
                 val = convert(Int64, idx)
                 elem_size = Int64(LLVM.storage_size(dl, cur_ty))
                 byte_offset += val * elem_size
-                if cur_ty isa LLVM.ArrayType
+                if cur_ty isa Union{LLVM.ArrayType,LLVM.VectorType}
                     cur_ty = cur_ty.element_type
                 end
             end
@@ -1442,8 +1442,21 @@ function fixup_negative_wg_constexprs!(mod::LLVM.Module)
                     LLVM.@dispose builder=LLVM.IRBuilder() begin
                         LLVM.position!(builder, insertion_point(inst))
                         zero = LLVM.ConstantInt(T_i64, 0)
-                        scalar_ty = pointee_ty.element_type
+                        # Keep offsets in scalar components when the allocation holds vectors.
+                        # Dividing a half-sized GEP stride by sizeof(<4 x half>)
+                        # previously made its dynamic index zero.
+                        scalar_ty = elem_ty isa LLVM.VectorType ? elem_ty.element_type : elem_ty
                         scalar_size = Int64(LLVM.storage_size(dl, scalar_ty))
+                        component_gep = elem_ty isa LLVM.VectorType
+                        gep_leaf = gep_src_ty
+                        while gep_leaf isa Union{LLVM.ArrayType,LLVM.VectorType}
+                            gep_leaf = gep_leaf.element_type
+                        end
+                        if Int64(LLVM.storage_size(dl, gep_leaf)) % scalar_size != 0 || byte_offset % scalar_size != 0
+                            scalar_ty = LLVM.Int8Type()
+                            scalar_size = 1
+                            component_gep = true
+                        end
 
                         # Compute total byte offset: CE offset + GEP dynamic offset
                         # Then convert to flat scalar index
@@ -1471,12 +1484,12 @@ function fixup_negative_wg_constexprs!(mod::LLVM.Module)
                                 if idx.value_type != T_i64
                                     idx = LLVM.sext!(builder, idx, T_i64, "wg_negce_idx64")
                                 end
-                                stride = total_scalar_count(gep_cur)
+                                stride = Int64(LLVM.storage_size(dl, gep_cur)) ÷ scalar_size
                                 if stride != 1
                                     idx = LLVM.mul!(builder, idx, LLVM.ConstantInt(T_i64, stride), "wg_negce_s")
                                 end
                                 flat_idx = LLVM.add!(builder, flat_idx, idx, "wg_negce_acc")
-                                if gep_cur isa LLVM.ArrayType
+                                if gep_cur isa Union{LLVM.ArrayType,LLVM.VectorType}
                                     gep_cur = gep_cur.element_type
                                 end
                             end
@@ -1484,8 +1497,9 @@ function fixup_negative_wg_constexprs!(mod::LLVM.Module)
                             continue
                         end
 
-                        new_gep = LLVM.gep!(builder, pointee_ty, gv,
-                                           LLVM.Value[zero, flat_idx], "wg_negce_gep")
+                        new_gep = component_gep ?
+                            LLVM.gep!(builder, scalar_ty, gv, LLVM.Value[flat_idx], "wg_negce_gep") :
+                            LLVM.gep!(builder, pointee_ty, gv, LLVM.Value[zero, flat_idx], "wg_negce_gep")
                         LLVM.replace_uses!(inst, new_gep)
                     end
                     LLVM.erase!(inst)
@@ -4523,8 +4537,13 @@ After SROA eliminates allocas, `inttoptr i64 %bda_val to ptr` instructions
 be `inttoptr i64 %bda_val to ptr addrspace(1)` for PhysicalStorageBuffer.
 
 This pass finds `inttoptr to ptr` (addrspace 0) that feed into loads/stores/GEPs
-and converts them to addrspace 1. We also need to update any GEPs and loads/stores
-that use the converted pointer to use the correct addrspace(1) pointer type.
+and converts them to addrspace 1. A GEP on the converted pointer is rebuilt on it, so
+its result is an addrspace(1) pointer too, and so on down a chain of GEPs: an LLVM
+GEP's result type follows its base, and a use replaced by a value of another type
+leaves the module invalid (a GEP printing an addrspace(1) base and an addrspace(0)
+result, which no parser reads back). Loads and stores take the addrspace(1) pointer
+as their pointer operand. Other users keep receiving it in their addrspace(0) slot,
+which the emitter resolves by tracing pointers to their base.
 """
 function fix_inttoptr_addrspace!(mod::LLVM.Module)
     T_i8 = LLVM.Int8Type()
@@ -4561,14 +4580,28 @@ function fix_inttoptr_addrspace!(mod::LLVM.Module)
             LLVM.@dispose builder=LLVM.IRBuilder() begin
                 LLVM.position!(builder, insertion_point(old_inst))
                 new_inst = LLVM.inttoptr!(builder, src_val, T_ptr_as1, "bda_ptr")
-                # Update all uses: replace addrspace(0) pointer with addrspace(1)
-                # For GEPs, loads, stores — they work with opaque pointers,
-                # the address space is determined by the pointer operand.
-                LLVM.replace_uses!(old_inst, new_inst)
-                LLVM.erase!(old_inst)
+                replace_pointer_addrspace!(builder, old_inst, new_inst)
             end
         end
     end
+end
+
+"""Replace pointer `old` by `new`, the same address in another address space, and erase
+`old`. A GEP whose base is `old` is rebuilt on `new` (same source element type, indices
+and inbounds flag), recursively, so every GEP result carries `new`'s address space."""
+function replace_pointer_addrspace!(builder, old::LLVM.Instruction, new::LLVM.Value)
+    for use in collect(LLVM.uses(old))
+        gep = LLVM.user(use)
+        gep isa LLVM.GetElementPtrInst && LLVM.operands(gep)[1] == old || continue
+        LLVM.position!(builder, insertion_point(gep))
+        source = LLVM.LLVMType(LLVM.API.LLVMGetGEPSourceElementType(gep))
+        indices = collect(LLVM.Value, LLVM.operands(gep)[2:end])
+        rebuilt = LLVM.gep!(builder, source, new, indices, LLVM.name(gep))
+        LLVM.API.LLVMSetIsInBounds(rebuilt, LLVM.API.LLVMIsInBounds(gep))
+        replace_pointer_addrspace!(builder, gep, rebuilt)
+    end
+    LLVM.replace_uses!(old, new)
+    LLVM.erase!(old)
 end
 
 """

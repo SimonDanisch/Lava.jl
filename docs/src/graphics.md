@@ -12,9 +12,10 @@ intrinsics:
 
 ```julia
 using Lava, GeometryBasics
+import Shaders
 
 function triangle()
-    i = Lava.vertex_index()                     # one-based
+    i = Shaders.vertex_index()                  # one-based
     x = i == Int32(1) ? -1f0 : i == Int32(2) ? 1f0 : 0f0
     y = i == Int32(3) ? 1f0 : -1f0
     set_position!(Vec4f(x, y, 0f0, 1f0))
@@ -51,7 +52,7 @@ intrinsics count from zero, as SPIR-V does.
 A stage whose execution modes are part of the module takes a `config`:
 
 * geometry: `GeometryConfig(; input, output, max_vertices, invocations)`, with the
-  input and output [`Topology`](@ref);
+  input and output `Shaders.Topology`;
 * tessellation: [`TessConfig`](@ref)`(; vertices, spacing, winding, domain)`;
 * mesh: `MeshConfig`, the vertex and primitive limits and the output topology.
 
@@ -64,6 +65,6 @@ lava_compile(edges, Tuple{}; stage = :geometry, config = cfg)
 
 A mesh stage body emits vertices and primitives through a `MeshEmitter`
 (`emit!`, `set_mesh_vertex!`, `set_mesh_triangle!`, `set_mesh_outputs!`). The same
-body runs on the host through `Lava.HostMeshOutput`, which records what it emitted,
+body runs on the host through `Shaders.HostMeshOutput`, which records what it emitted,
 so a mesh stage can be tested without a device. Mantle lowers geometry stages onto
 mesh stages on backends without a geometry stage.

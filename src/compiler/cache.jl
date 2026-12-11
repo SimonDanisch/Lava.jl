@@ -103,8 +103,8 @@ end
                     readonly=0) -> CompilerJob
 
 The compile job of compute kernel `f` taking arguments of types `tt`, in the
-current world. `readonly` has bit `k - 1` set for each argument `k` whose memory
-nothing writes while the kernel runs (`LavaCompilerParams`).
+current world. `readonly` has bit `k - 1` set for each argument `k` the kernel only
+reads and no argument it writes reaches (`LavaCompilerParams`).
 """
 lava_kernel_job(@nospecialize(f), @nospecialize(tt); workgroup_size::NTuple{3,Int},
                 enable_ray_query::Bool = false, features::TargetFeatures = TargetFeatures(),
@@ -266,12 +266,12 @@ function persisted(compile, ns::String, mod::LLVM.Module, settings...)
 end
 
 """Cache the large WGSL sources that are expensive to reconstruct from SPIR-V."""
-function persisted_wgsl(print_shader, words, heaps, linear, flip_y)
+function persisted_wgsl(print_shader, words, heaps, linear, flip_y, matrix_subgroup_width)
     keep = length(words) >= 8192 && HAS_OBJECT_CACHE && !generating_output() &&
            !kernel_dump_wanted() && ObjCache.enabled()
     keep || return print_shader()
     bytes = Vector{UInt8}(reinterpret(UInt8, words))
-    settings = serialized((compiler_identity(), heaps, linear, flip_y))
+    settings = serialized((compiler_identity(), heaps, linear, flip_y, matrix_subgroup_width))
     key = ObjCache.keyhash(PERSISTED_SCHEMA, bytes, settings)
     found = ObjCache.get("Lava/wgsl", key)
     found === nothing || return String(found)

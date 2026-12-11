@@ -21,9 +21,10 @@
 
 using Test
 using Lava
-# The portable shader vocabulary is KernelInterface's: the stage tests name
-# `Lava.vertex_index`, not `Lava.vertex_index`.
 import KernelInterface
+# The portable shader vocabulary is the `Shaders` package's: the stage tests name
+# `Shaders.vertex_index`, which Lava lowers.
+import Shaders
 
 # "No Vulkan driver" means no GPU, not no loader. `src/Lava.jl` builds the
 # compiler only under `@static if Vulkan.HAS_LOADER`, and macOS has no loader, so
@@ -75,6 +76,9 @@ import .SPIRVTestUtils: check, check_not, check_dag, check_sequence, check_count
         include(joinpath(@__DIR__, "test_private_alias_bounds.jl"))
         include(joinpath(@__DIR__, "test_punned_store_into_array.jl"))
         include(joinpath(@__DIR__, "test_select_private_device_load.jl"))
+        include(joinpath(@__DIR__, "test_bounded_stores.jl"))
+        include(joinpath(@__DIR__, "test_inttoptr_addrspace_geps.jl"))
+        include(joinpath(@__DIR__, "test_argument_member_type.jl"))
         include(joinpath(@__DIR__, "test_subword_integer_alloca.jl"))
         include(joinpath(@__DIR__, "test_memcpy_chunk_alignment.jl"))
         include(joinpath(@__DIR__, "test_memset_run_time_length.jl"))
@@ -103,10 +107,13 @@ import .SPIRVTestUtils: check, check_not, check_dag, check_sequence, check_count
         include(joinpath(@__DIR__, "test_dynamic_memset.jl"))
         include(joinpath(@__DIR__, "test_fpclasses.jl"))
         include(joinpath(@__DIR__, "test_workgroup_byte_offsets.jl"))
+        include(joinpath(@__DIR__, "test_workgroup_component_access.jl"))
         include(joinpath(@__DIR__, "test_argument_loads.jl"))
+        include(joinpath(@__DIR__, "test_deterministic_emission.jl"))
         include(joinpath(@__DIR__, "test_narrow_store_into_field.jl"))
         include(joinpath(@__DIR__, "test_push_block_type.jl"))
-        include("test_union_values.jl")
+        include(joinpath(@__DIR__, "test_push_block_member.jl"))
+        include(joinpath(@__DIR__, "test_union_values.jl"))
     end
 
     # ── Tier 2: validation and structure ─────────────────────────────────────

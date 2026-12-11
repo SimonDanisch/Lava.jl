@@ -2,6 +2,7 @@
 # The Vulkan loader must be able to discover lavapipe.
 using Lava, Mantle, Test
 include(joinpath(@__DIR__, "..", "fixtures", "memory_kernels.jl"))
+include(joinpath(@__DIR__, "..", "fixtures", "workgroup_row_steps.jl"))
 
 # Tell Mantle's access analysis what the LLVM memory intrinsics do to these arguments.
 Mantle.argument_usage(::Type{typeof(memory_copy_bytes!)}, ::Type{<:Tuple{Any,Any,Int32,Int32,Val}}) =
@@ -96,5 +97,20 @@ Mantle.argument_usage(::Type{typeof(memory_fill_fixed!)}, ::Type{<:Tuple{Any,Int
         KI.@launch device numgroups=2 workgroupsize=8 memory_workgroup_records!(dest, source)
         KI.synchronize(device)
         @test Array(dest) == input[[8; 1:7; 16; 9:15]]
+    end
+
+    # The rows `test/spirv/test_workgroup_pointer_steps.jl` checks the instructions of.
+    @testset "Workgroup vector rows stepped in bytes" begin
+        for LD in (4, 5, 6)
+            out = Mantle.devicearray(device, fill(-7f0, 64LD))
+            KI.@launch device numgroups=1 workgroupsize=64 workgroup_row_steps!(out, Val(LD))
+            KI.synchronize(device)
+            @test Array(out) == row_steps_expected(LD)
+
+            out = Mantle.devicearray(device, fill(-7f0, 128LD))
+            KI.@launch device numgroups=1 workgroupsize=64 workgroup_staging_rows!(out, Int32(3), Val(LD))
+            KI.synchronize(device)
+            @test Array(out) == [row_steps_expected(LD, 2000); row_steps_expected(LD, 2500)]
+        end
     end
 end

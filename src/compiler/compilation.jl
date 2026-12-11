@@ -208,8 +208,8 @@ end
 const SPIRV_OPT_ENABLED = Ref(true)  # enabled: cleans up StructurizeCFG's redundant phis
                                       # that RADV miscompiles for loops containing `continue`
 
-# Directory for the unconditional "last compiled kernel" debug dumps
-# (LLVM IR / SPIR-V / disasm).  Defaults to the OS temp dir — `/tmp` on Unix,
+# Directory for the debug files: a kernel that failed validation (LLVM IR / SPIR-V /
+# disasm) and the pass dumps the debug switches ask for.  Defaults to the OS temp dir — `/tmp` on Unix,
 # `%TEMP%` on Windows — so the writes are portable; hardcoded `/tmp/` crashed
 # on Windows where it doesn't exist.  Override with LAVA_DEBUG_DIR.
 lava_debug_dir() = get(ENV, "LAVA_DEBUG_DIR", tempdir())
@@ -504,8 +504,6 @@ function lava_compile_full(@nospecialize(f), @nospecialize(tt);
         spirv_bytes, source_map = emit_spirv_from_llvm(mod, wrapper_name, workgroup_size)
 
         # Validation
-        write(lava_debug_path("lava_last.spv"), spirv_bytes)
-        write(lava_debug_path("lava_last.ll"), post_pass_ir)
         dump_spirv_to_disk(spirv_bytes, post_pass_ir, wrapper_name; entry_name)
         if validate
             validate_spirv(spirv_bytes, post_pass_ir, source_map)
@@ -550,8 +548,6 @@ function lava_compile_gfx_full(@nospecialize(f), @nospecialize(tt);
 
         spirv_bytes, source_map = emit_spirv_from_llvm_gfx(mod, wrapper_name, stage; config=config)
 
-        write(lava_debug_path("lava_last.spv"), spirv_bytes)
-        write(lava_debug_path("lava_last.ll"), post_pass_ir)
         dump_spirv_to_disk(spirv_bytes, post_pass_ir, wrapper_name; entry_name)
         if validate
             validate_spirv(spirv_bytes, post_pass_ir, source_map)
@@ -896,12 +892,9 @@ function gfx_shader(mod::LLVM.Module, meta, job::GPUCompiler.CompilerJob; stage:
     end
 
     ir = string(mod)
-    write(lava_debug_path("lava_last_gfx_$(stage).ll"), ir)
 
     # Graphics-specific SPIR-V emission
     spirv_bytes, source_map = emit_spirv_from_llvm_gfx(mod, wrapper_name, stage; config, features)
-
-    write(lava_debug_path("lava_last_gfx_$(stage).spv"), spirv_bytes)
 
     if validate
         validate_spirv(spirv_bytes, ir, source_map)
@@ -1177,10 +1170,9 @@ function run_llvm_passes!(mod::LLVM.Module, entry_fn::LLVM.Function;
     # for BDA pointer fields. These should be addrspace 1 (PhysicalStorageBuffer)
     # for correct SPIR-V emission. Convert them and update all downstream uses.
     fix_inttoptr_addrspace!(mod)
-    # Note: IR is temporarily invalid here — addrspace(1) inttoptr results are used by
-    # GEPs that still reference the original addrspace(0) type. The SPIR-V emitter
-    # handles this correctly, and subsequent passes don't depend on address space
-    # consistency in GEP source types. Skipping verify here.
+    # GEP chains on the converted pointers are rebuilt in addrspace(1). Other users
+    # (phis, selects, calls) still receive an addrspace(1) value in an addrspace(0)
+    # slot, which the SPIR-V emitter resolves by tracing to the base. Skipping verify here.
 
     # ── Remove Julia runtime artifacts from inlined error paths ──
     # After force-inlining, error/boxing helpers may reference Julia runtime:
@@ -1189,10 +1181,10 @@ function run_llvm_passes!(mod::LLVM.Module, entry_fn::LLVM.Function;
     # These are dead error paths that will never execute on GPU. Remove them
     # so the SPIR-V emitter doesn't need to handle runtime declarations.
     remove_julia_runtime_artifacts!(mod)
-    # After fix_inttoptr_addrspace!, IR has addrspace mismatches in GEPs (addrspace(1)
-    # pointers used by addrspace(0) typed GEPs). This is handled correctly by the SPIR-V
-    # emitter but makes LLVM.verify fail. Disable per-pass verification for the rest.
-    # The final SPIR-V output is validated by spirv-val instead.
+    # After fix_inttoptr_addrspace!, users other than GEPs, loads and stores may hold an
+    # addrspace(1) pointer in an addrspace(0) slot. The SPIR-V emitter handles it but
+    # LLVM.verify does not. Disable per-pass verification for the rest. The final
+    # SPIR-V output is validated by spirv-val instead.
     verify_passes = false
 
     # ── Lower LLVM intrinsics unsupported by SPIR-V ──
@@ -1451,6 +1443,7 @@ function run_llvm_passes!(mod::LLVM.Module, entry_fn::LLVM.Function;
     # fuses a multiply into the conversion, whatever the SPIR-V says (see the
     # pass). Last, so no InstCombine runs after it; it adds no blocks.
     narrow_in_integers!(mod)
+    lower_packed_half_extracts!(mod)
     lower_fpclasses!(mod)
     # A divisor that became a constant after the first `lower_wide_divisions!`
     # (inlining, InstCombine, unrolling): straight-line, so safe after the CFG is
@@ -1464,6 +1457,11 @@ function run_llvm_passes!(mod::LLVM.Module, entry_fn::LLVM.Function;
     lower_wide_products!(mod)
     widen_odd_integers!(mod)
     checkpoint("widen_odd_integers!")
+
+    # ── Bounds-checked stores, each a selection of its own ──
+    # After every pass that reasons about the CFG: the structurizer never sees them.
+    lower_bounded_stores!(mod)
+    checkpoint("lower_bounded_stores!")
 
     return nothing
 end
@@ -1829,6 +1827,64 @@ function mark_pointer_mismatches!(mod::LLVM.Module, entry_fn::LLVM.Function)
 end
 
 """
+    steps_workgroup_parameter(fn, stepping) -> Bool
+
+Whether `fn` does pointer arithmetic on a Workgroup pointer it was passed: a GEP whose
+first index is not zero off the parameter or a pointer made from it, or such a pointer
+passed to a function in `stepping`. Logical pointers have no arithmetic, and a
+Workgroup `OpPtrAccessChain` is not stepped reliably (NVIDIA, see
+`emit_element_byte_step!`): the step can only fold into the index of the array the
+caller points into.
+"""
+function steps_workgroup_parameter(fn::LLVM.Function, stepping::Set{LLVM.Function})
+    derived = Set{LLVM.Value}(p for p in LLVM.parameters(fn)
+                              if p.value_type isa LLVM.PointerType && p.value_type.addrspace == 3)
+    isempty(derived) && return false
+    grown = true
+    while grown
+        grown = false
+        for bb in fn.blocks, inst in bb.instructions
+            inst in derived && continue
+            inst isa Union{LLVM.GetElementPtrInst,LLVM.PHIInst,LLVM.SelectInst,
+                           LLVM.BitCastInst,LLVM.AddrSpaceCastInst} || continue
+            any(in(derived), LLVM.operands(inst)) || continue
+            push!(derived, inst)
+            grown = true
+        end
+    end
+    for bb in fn.blocks, inst in bb.instructions
+        if inst isa LLVM.GetElementPtrInst && LLVM.operands(inst)[1] in derived
+            first = LLVM.operands(inst)[2]
+            first isa LLVM.ConstantInt && iszero(convert(Int64, first)) || return true
+        elseif inst isa LLVM.CallInst && inst.called_operand in stepping
+            any(in(derived), LLVM.arguments(inst)) && return true
+        end
+    end
+    return false
+end
+
+"Mark every helper that steps a Workgroup pointer parameter `alwaysinline`, and its callers that pass one."
+function mark_workgroup_parameter_steps!(mod::LLVM.Module, entry_fn::LLVM.Function)
+    stepping = Set{LLVM.Function}()
+    grown = true
+    while grown
+        grown = false
+        for fn in mod.functions
+            (fn === entry_fn || isempty(fn.blocks) || fn in stepping) && continue
+            steps_workgroup_parameter(fn, stepping) || continue
+            push!(stepping, fn)
+            grown = true
+        end
+    end
+    for fn in stepping
+        attrs = fn.function_attributes
+        delete!(attrs, LLVM.EnumAttribute("noinline"))
+        push!(attrs, LLVM.EnumAttribute("alwaysinline"))
+    end
+    return !isempty(stepping)
+end
+
+"""
 Debug knob: substrings of entry-function names that should be compiled
 with the `force_inline_all=true` escape hatch. When the entry_fn's name
 contains any of these substrings, all helpers get inlined into it,
@@ -1957,6 +2013,10 @@ function force_inline_all!(mod::LLVM.Module, entry_fn::LLVM.Function;
         # type-pun stays inside one OpFunction where Lava's PTM resolves it
         # context-locally.
         mark_pointer_mismatches!(mod, entry_fn)
+
+        # A helper that steps a Workgroup pointer it was passed has no array index
+        # to fold the step into; inlined, the step folds into its caller's.
+        mark_workgroup_parameter_steps!(mod, entry_fn)
     end
 
     # Force-inline functions whose ray-query state would otherwise cross a
@@ -2413,7 +2473,7 @@ function emit_combined_workgroup_block!(state::SPIRVEmitterState,
 
     for (i, gv) in enumerate(wg_globals)
         # (var, inner_type_spirv, inner_llvm_type, member_index) — preamble drills to member i.
-        state.wg_wrapped_vars[gv] = (var_id, member_spirv[i], member_lly[i], UInt32(i - 1))
+        push!(state.wg_wrapped_vars, gv => (var_id, member_spirv[i], member_lly[i], UInt32(i - 1)))
         set_pointee_type!(state.type_ctx.ptm, gv, member_lly[i]; priority=5)
         gv_name = gv.name
         isempty(gv_name) || emit_name!(mod, var_id, gv_name)
@@ -2703,47 +2763,41 @@ end
 # ── Stage 3: SPIR-V Validation ──
 
 """
-Validate SPIR-V binary using spirv-val. On failure, writes debug artifacts
-to `lava_debug_path("lava_last.{spv,dis,ll}")` — the `.ll` only when the IR was
-captured — and throws with a focused error excerpt.
+Validate SPIR-V binary using spirv-val. On failure, keeps the binary, its
+disassembly and the LLVM IR (when it was captured) in `lava_debug_dir()` under a
+name of this call's own, and throws with a focused error excerpt naming them.
 """
 function validate_spirv(spirv_bytes::Vector{UInt8}, llvm_ir::String="",
                           source_map::Dict{UInt32, Tuple{String, Int}}=Dict{UInt32, Tuple{String, Int}}())
     spirv_val = SPIRV_Tools_jll.spirv_val()
     spirv_dis_cmd = SPIRV_Tools_jll.spirv_dis()
-    # A file of this call's own, not `lava_last.spv`: that is ONE path per
-    # machine, and parallel precompile workers all compile kernels. spirv-val
-    # read whatever another process had just written there, or the empty file
-    # its `write` truncated to — "Invalid instruction word count: 0" and a
-    # duplicate Id in DepthAnything's precompile, on NVIDIA and on RADV; 3 of 300
-    # validations of a valid kernel failed with a second process rewriting the
-    # path. The other direction is silent: an invalid kernel validated as the
-    # valid one next door.
-    spv_path = lava_debug_path("lava_last.spv")
-    # Keep the validated file on the dump's filesystem so publishing it needs
-    # only a rename. Force-moving across filesystems can remove the shared
-    # destination while another compiler thread is publishing its shader.
-    val_path = tempname(dirname(spv_path)) * ".spv"
-    write(val_path, spirv_bytes)
+    # A file of this call's own, and nothing written to a path two compiles share.
+    # `lava_last.spv` was ONE path per machine, and parallel precompile workers all
+    # compile kernels: spirv-val read whatever another process had just written
+    # there, or the empty file its `write` truncated to ("Invalid instruction word
+    # count: 0" in DepthAnything's precompile, 3 of 300 validations of a valid
+    # kernel). Validating a file of its own and then renaming it over
+    # `lava_last.spv` as the "last compiled kernel" still raced: on Windows a rename
+    # onto a file another thread is renaming onto fails, and Lava's own parallel
+    # compiles failed with it; elsewhere the "last" kernel was any of them.
+    stem = tempname(lava_debug_dir(); cleanup = false)
+    spv_path = stem * ".spv"
+    write(spv_path, spirv_bytes)
     record_subprocess!("write spirv for spirv-val", 0.0, length(spirv_bytes))
 
     # Validate — capture stderr via temp file (spirv-val writes errors to stderr)
     val_err_file = tempname()
     # `lava_run` (not `wait(p)`): the wait condition can be lost once a Vulkan
     # device is up. Fail open on timeout — Vulkan rejects invalid SPIR-V anyway.
-    p = lava_run(pipeline(`$spirv_val --target-env vulkan1.3 --scalar-block-layout $val_path`;
+    p = lava_run(pipeline(`$spirv_val --target-env vulkan1.3 --scalar-block-layout $spv_path`;
                           stderr=val_err_file, stdout=devnull); label="spirv-val")
-    # Kept afterwards as the "last compiled kernel" dump the other compile paths
-    # write too — moved there, never read back from there.
-    if !process_exited(p)
-        rm(val_err_file; force=true)
-        Base.Filesystem.rename(val_path, spv_path)
-        return nothing
-    end
+    # The binary of a validation that timed out stays: the spirv-val `lava_run` just
+    # killed may still hold it open, which on Windows stops `rm`.
+    process_exited(p) || return nothing
     val_errors = isfile(val_err_file) ? read(val_err_file, String) : ""
     rm(val_err_file; force=true)
     if p.exitcode == 0
-        Base.Filesystem.rename(val_path, spv_path)
+        rm(spv_path)
         return nothing
     end
 
@@ -2752,7 +2806,7 @@ function validate_spirv(spirv_bytes::Vector{UInt8}, llvm_ir::String="",
     # Disassemble and save (spawn + poll, not the deadlock-prone read(cmd))
     dis = try
         dis_out = tempname() * ".dis"
-        pd = lava_run(pipeline(`$spirv_dis_cmd --no-color $val_path`; stdout=dis_out); label="spirv-dis")
+        pd = lava_run(pipeline(`$spirv_dis_cmd --no-color $spv_path`; stdout=dis_out); label="spirv-dis")
         txt = (process_exited(pd) && pd.exitcode == 0 && isfile(dis_out)) ? read(dis_out, String) : ""
         rm(dis_out; force=true)
         txt
@@ -2764,15 +2818,13 @@ function validate_spirv(spirv_bytes::Vector{UInt8}, llvm_ir::String="",
         @warn "Lava: spirv-dis failed; diagnostic will omit the disassembly" exception = ex
         ""
     end
-    # The binary that FAILED, where the message says to look. Another process
-    # may overwrite it later; the message is built from this call's own copy.
-    Base.Filesystem.rename(val_path, spv_path)
-    dis_path = lava_debug_path("lava_last.dis")
-    ll_path = lava_debug_path("lava_last.ll")
+    # The binary that FAILED stays where the message says to look, beside its
+    # disassembly and IR.
+    dis_path = stem * ".dis"
+    ll_path = stem * ".ll"
     isempty(dis) || write(dis_path, dis)
     # The IR is only captured when kernels are being dumped, so it can be empty
-    # here; listing a `lava_last.ll` that was never written sent a reader to a
-    # file from some earlier compile, or to none.
+    # here; the message then says so rather than naming a file nobody wrote.
     isempty(llvm_ir) || write(ll_path, llvm_ir)
 
     io = IOBuffer()

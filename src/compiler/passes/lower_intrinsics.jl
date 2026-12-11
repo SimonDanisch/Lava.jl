@@ -531,7 +531,8 @@ function stopdeadinvocations!(fn::LLVM.Function,
             LLVM.store!(builder, LLVM.ConstantInt(T_i1, 1), flag)
         end
         for inst in effects
-            guardeffect!(builder, fn, inst, flag)
+            bounded_store_call(inst) ? fold_into_bounded_store!(builder, inst, flag) :
+                                       guardeffect!(builder, fn, inst, flag)
         end
     end
     return nothing
@@ -557,6 +558,25 @@ function haseffect(inst::LLVM.Instruction, barrier_fn_name::AbstractString,
     end
     function_contains_barrier(callee, barrier_fn_name, barrier_memo) && return false
     return true
+end
+
+"""Whether `inst` is a `Shaders.bounded_store!` before its lowering (`device/bounded_memory.jl`)."""
+bounded_store_call(@nospecialize(inst)) = inst isa LLVM.CallInst &&
+    (callee = inst.called_operand; callee isa LLVM.Function && startswith(callee.name, "_lava_bounded_store_"))
+
+"""
+A bounded store runs only while `flag` is clear by its own predicate, without a branch:
+where the flag is set its offset becomes the largest of its type, past every limit, so
+`lower_bounded_stores!` stores nothing there. The store is one call until after
+structurization, and so stays a call here too.
+"""
+function fold_into_bounded_store!(builder::LLVM.IRBuilder, call::LLVM.CallInst, flag::LLVM.Value)
+    offset = LLVM.arguments(call)[2]
+    LLVM.position!(builder, LLVM.before(call))
+    threw = LLVM.load!(builder, LLVM.Int1Type(), flag, "threw.now")
+    outside = LLVM.ConstantInt(LLVM.value_type(offset), -1)
+    LLVM.API.LLVMSetOperand(call, 1, LLVM.select!(builder, threw, outside, offset))
+    return nothing
 end
 
 """

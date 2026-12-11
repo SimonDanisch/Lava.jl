@@ -1,7 +1,7 @@
 # API reference
 
-Exported names are reachable after `using Lava`. The device vocabulary has its own
-[reference page](vocabulary_api.md).
+Exported names are reachable after `using Lava`. The device vocabulary is the
+`Shaders` package's; see [the device vocabulary](vocabulary.md).
 
 ## Compiling
 
@@ -15,17 +15,10 @@ LavaDeviceArray
 
 ## Stage configuration
 
+Topologies and `GeometryConfig` are the device vocabulary's (`Shaders`); the
+tessellation configuration is Lava's.
+
 ```@docs
-Topology
-TriangleList
-TriangleStrip
-LineList
-LineStrip
-PointList
-PatchList
-LineListAdjacency
-LineStripAdjacency
-GeometryConfig
 TessConfig
 TessSpacing
 EqualSpacing

@@ -45,15 +45,14 @@ Windows), Intel, or lavapipe (`Lavapipe_jll`) as a CPU device.
 
 ## The device vocabulary
 
-`src/vocabulary/` declares the device-side functions and types that kernels and
-shaders are written against and that KernelInterface does not have yet: cooperative
+The device-side functions and types that kernels and shaders are written against and
+that KernelInterface does not have are the `Shaders` package's, in the
+[Mantle.jl](https://github.com/SimonDanisch/Mantle.jl) repository: cooperative
 matrices (`CoopMatrix`, `AcceleratedMatrix`, `MatrixShape`, `coopmat_*`), tensor
 layouts, the graphics builtins (`vertex_index`, `frag_coord`, `discard`, …), the mesh
-pipeline (`MeshConfig`, `MeshEmitter`, …) and `DeviceCaps`. The functions have no
-device methods here. Each backend supplies them as overlays in its own method table:
-Lava for Vulkan, Mantle's Metal backend for Metal. It loads without a Vulkan loader,
-so a Metal-only machine can use it too. The names are public, not exported. Mantle
-re-exports the ones a user writes.
+pipeline (`MeshConfig`, `MeshEmitter`, …) and `DeviceCaps`. Each backend supplies them
+as overlays in its own method table; Lava's are the Vulkan ones. The names are public,
+not exported. Mantle re-exports the ones a user writes.
 
 ## Running a kernel
 
@@ -121,12 +120,11 @@ post-pass IR to a directory.
 ```
 src/
 ├── Lava.jl            module, exports
-├── vocabulary/        the device vocabulary, shared by every backend
 ├── compiler/          GPUCompiler target, caches, compilation pipeline
 │   ├── passes/        LLVM IR passes ahead of the emitter
 │   └── spirv/         the SPIR-V emitter: types, instructions, graphics,
 │                      cooperative matrices, ray queries
-├── device/            device intrinsics and the Vulkan overlays of the vocabulary,
+├── device/            device intrinsics and the Vulkan overlays of `Shaders`,
 │                      KernelInterface, KernelAbstractions, Base math and Atomix
 ├── graphics/types.jl  tessellation stage configuration
 └── runtime/           compile-time error types and intrinsic helpers

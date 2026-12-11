@@ -15,9 +15,10 @@ struct LavaCompilerParams <: GPUCompiler.AbstractCompilerParams
     # two devices with different feature sets compile the same kernel twice, as
     # they must.
     features::TargetFeatures
-    # Bit `k - 1` set for each argument `k` of the kernel's signature whose memory nothing
-    # writes while the kernel runs (Mantle's access walk decides). Its loads are marked
-    # invariant (`mark_readonly_loads!`). A flag rather than a `Lava.Const` argument type, so
+    # Bit `k - 1` set for each argument `k` of the kernel's signature that the kernel reads
+    # and does not write, and that no argument it writes reaches (Mantle's access walk
+    # decides). Its loads are marked invariant (`mark_readonly_loads!`) if the kernel's other
+    # writes provably land elsewhere. A flag rather than a `Lava.Const` argument type, so
     # the compile infers the signature the walk inferred. Bits, not a vector: the params are
     # in the inference cache's owner token, which Julia compares with `===`, so a vector
     # (even an empty one) gave every job a cache of its own.
@@ -387,6 +388,8 @@ function GPUCompiler.isintrinsic(::LavaCompilerJob, fn::String)
     # "unsupported tensor-addressing op") rather than silently accepting.
     startswith(fn, "_lava_coopmat_") && return true
     startswith(fn, "_lava_tensor_") && return true
+    # Bounds-checked stores, a selection each after structurization (`lower_bounded_stores!`).
+    startswith(fn, "_lava_bounded_store_") && return true
     # A throw's flag store, which `wrap_entry_for_vulkan!` lowers (or deletes)
     # before anything is emitted.
     fn == "_lava_signal_exception" && return true

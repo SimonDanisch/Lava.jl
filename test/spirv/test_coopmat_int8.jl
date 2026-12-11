@@ -17,6 +17,7 @@
 # difference but a different number — so both halves are checked here.
 
 using Test
+import Shaders
 if !@isdefined(SPIRVTestUtils)
     include(joinpath(@__DIR__, "..", "spirv_test_utils.jl"))
 end
@@ -35,9 +36,9 @@ import .SPIRVTestUtils: check, check_not, check_regex, compile_and_disasm
         @inbounds sa[lid] = Int8(lid % 7)
         @inbounds sb[lid] = Int8(lid % 5)
         Lava.lava_workgroup_barrier()
-        a = Lava.CoopMatrix{Int8,16,16,Lava.MatrixA,Lava.SubgroupScope}(sa, 1, 16)
-        b = Lava.CoopMatrix{Int8,16,16,Lava.MatrixB,Lava.SubgroupScope}(sb, 1, 16)
-        c = zero(Lava.CoopMatrix{Int32,16,16,Lava.Accumulator,Lava.SubgroupScope})
+        a = Shaders.CoopMatrix{Int8,16,16,Shaders.MatrixA,Shaders.SubgroupScope}(sa, 1, 16)
+        b = Shaders.CoopMatrix{Int8,16,16,Shaders.MatrixB,Shaders.SubgroupScope}(sb, 1, 16)
+        c = zero(Shaders.CoopMatrix{Int32,16,16,Shaders.Accumulator,Shaders.SubgroupScope})
         c = muladd(a, b, c)
         copyto!(sc, 1, 16, c)
         Lava.lava_workgroup_barrier()
@@ -82,9 +83,9 @@ end
         @inbounds sa[lid] = UInt8(lid % 7)
         @inbounds sb[lid] = UInt8(lid % 5)
         Lava.lava_workgroup_barrier()
-        a = Lava.CoopMatrix{UInt8,16,16,Lava.MatrixA,Lava.SubgroupScope}(sa, 1, 16)
-        b = Lava.CoopMatrix{UInt8,16,16,Lava.MatrixB,Lava.SubgroupScope}(sb, 1, 16)
-        c = zero(Lava.CoopMatrix{UInt32,16,16,Lava.Accumulator,Lava.SubgroupScope})
+        a = Shaders.CoopMatrix{UInt8,16,16,Shaders.MatrixA,Shaders.SubgroupScope}(sa, 1, 16)
+        b = Shaders.CoopMatrix{UInt8,16,16,Shaders.MatrixB,Shaders.SubgroupScope}(sb, 1, 16)
+        c = zero(Shaders.CoopMatrix{UInt32,16,16,Shaders.Accumulator,Shaders.SubgroupScope})
         c = muladd(a, b, c)
         copyto!(sc, 1, 16, c)
         Lava.lava_workgroup_barrier()
