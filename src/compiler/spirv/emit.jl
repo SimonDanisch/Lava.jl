@@ -1772,6 +1772,45 @@ function component_pointer!(state::SPIRVEmitterState, base_id::UInt32, flat::UIn
     return ptr
 end
 
+# A byte GEP can follow an existing access to a vector array element. Recover a
+# flat component index so the access chain retains both the vector and its lane.
+function emit_workgroup_vector_byte_step!(state, inst, base_id, offset, arr_type; origin=nothing)
+    vec = arr_type.element_type
+    leaf = vec.element_type
+    width = compute_type_size(leaf, state.data_layout)
+    stride = compute_type_size(vec, state.data_layout)
+    stride == width * vec.length && divisible(offset, width) ||
+        logical_ptr_offset_error(inst, "a byte offset that does not select a whole vector component", SC.Workgroup)
+    idx_ty = offset.value_type
+    flat = fresh_id!(state.mod)
+    encode_instruction!(state.mod.functions, Op.OpSDiv, map_type!(state.type_ctx, idx_ty), flat,
+                        get_value_id!(state, offset), emit_int_constant!(state, idx_ty, Int64(width)))
+    u32 = map_type!(state.type_ctx, LLVM.Int32Type())
+    if idx_ty.width > 32
+        narrowed = fresh_id!(state.mod)
+        encode_instruction!(state.mod.functions, Op.OpUConvert, u32, narrowed, flat)
+        flat = narrowed
+    end
+    if origin !== nothing
+        base_id, path, previous, _ = origin
+        if !isempty(path)
+            ptr = fresh_id!(state.mod)
+            ty = map_pointer_type!(state.type_ctx, map_workgroup_type!(state.type_ctx, arr_type), SC.Workgroup)
+            encode_instruction!(state.mod.functions, Op.OpAccessChain, ty, ptr, base_id, path...)
+            base_id = ptr
+        end
+        first_component, combined = fresh_id!(state.mod), fresh_id!(state.mod)
+        encode_instruction!(state.mod.functions, Op.OpIMul, u32, first_component, previous,
+                            emit_constant_u32!(state.mod, UInt32(vec.length)))
+        encode_instruction!(state.mod.functions, Op.OpIAdd, u32, combined, first_component, flat)
+        flat = combined
+    end
+    state.value_map[inst] = component_pointer!(state, base_id, flat, vec)
+    state.vector_component_origin[inst] = (base_id, flat, vec)
+    set_pointee_type!(state.type_ctx.ptm, inst, leaf; priority=5)
+    return nothing
+end
+
 # `parts`, consecutive values of the scalar `comp`, as one value of `ty` with their bits.
 # A SPIR-V vector holds at most four: more are grouped by the elements of `ty`.
 function compose_components!(state::SPIRVEmitterState, parts::AbstractVector{UInt32},
@@ -5055,6 +5094,12 @@ function emit_byte_offset_gep!(state::SPIRVEmitterState, inst::LLVM.GetElementPt
             emit_workgroup_member_gep!(state, inst, base_id, byte_offset_val, elem_ty, elem_size) && return
         end
 
+        # A dynamic byte step into a vector array can select a component.
+        # Dividing by the vector size here would discard the component index.
+        if sc == SC.Workgroup && elem_ty isa LLVM.VectorType && !divisible(byte_offset_val, elem_size)
+            return emit_workgroup_vector_byte_step!(state, inst, base_id, byte_offset_val, base_pointee)
+        end
+
         # A dynamic offset that is not provably a whole number of elements, `(i << 4) | 8`
         # into `[4 x float]` elements say, must not be divided by the element size: that
         # drops the remainder, the float it picks, and every store lands on the first
@@ -5613,6 +5658,9 @@ function emit_element_byte_step!(state::SPIRVEmitterState, inst::LLVM.Value, bas
     elty = arr_type.element_type
     elem_size = compute_type_size(elty, state.data_layout)
     pointee(ty) = sc == SC.Workgroup ? map_workgroup_type!(state.type_ctx, ty) : map_type!(state.type_ctx, ty)
+    if sc == SC.Workgroup && elty isa LLVM.VectorType && !divisible(offset, elem_size)
+        return emit_workgroup_vector_byte_step!(state, inst, base_id, offset, arr_type; origin)
+    end
     if offset isa LLVM.ConstantInt && convert(Int64, offset) % elem_size != 0
         # Inside the element the base points to (a vector's component, a
         # struct's field): an access chain from the element, not a step.

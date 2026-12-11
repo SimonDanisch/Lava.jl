@@ -53,6 +53,7 @@ const LAVA_SOURCES = [
     "compiler/spirv/rayquery.jl",
     "compiler/spirv/coopmat.jl", "compiler/spirv/graphics.jl", "compiler/spirv/webgpu.jl",
     "compiler/wgsl/spirv.jl", "compiler/wgsl/printer.jl", "compiler/wgsl/module.jl",
+    "compiler/wgsl/heap_reads.jl", "compiler/wgsl/matrix.jl",
     "compiler/passes/type_stride_geps.jl",
     "compiler/passes/lift_geps.jl", "compiler/passes/retype_allocas.jl",
     "compiler/passes/cfg_utils.jl", "compiler/passes/structurize_cfg.jl",
@@ -67,7 +68,8 @@ const LAVA_SOURCES = [
     "device/atomics.jl", "device/subgroup.jl",
     "device/coopmat_intrinsics.jl", "device/tensor_intrinsics.jl",
     "device/kernelinterface.jl", "device/heap.jl", "device/unionarrays.jl", "device/devicearray.jl",
-    "device/constarray.jl", "device/bounded_memory.jl", "device/sharedmemory.jl", "device/ndrange.jl",
+    "device/constarray.jl", "device/bounded_memory.jl",
+    "device/sharedmemory.jl", "device/ndrange.jl",
 ]
 
 # The runtime's entry points into the driver. Naming any of these is the failure

@@ -1443,6 +1443,7 @@ function run_llvm_passes!(mod::LLVM.Module, entry_fn::LLVM.Function;
     # fuses a multiply into the conversion, whatever the SPIR-V says (see the
     # pass). Last, so no InstCombine runs after it; it adds no blocks.
     narrow_in_integers!(mod)
+    lower_packed_half_extracts!(mod)
     lower_fpclasses!(mod)
     # A divisor that became a constant after the first `lower_wide_divisions!`
     # (inlining, InstCombine, unrolling): straight-line, so safe after the CFG is

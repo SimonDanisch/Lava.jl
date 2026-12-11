@@ -184,3 +184,37 @@ function narrow_bits!(builder::LLVM.IRBuilder, x::LLVM.Value)
     bits16 = LLVM.trunc!(builder, or(magnitude, sign), shaped(LLVM.IntType(16), xt))
     return LLVM.bitcast!(builder, bits16, shaped(LLVM.HalfType(), xt))
 end
+"""Extract half values from their packed integer words without emitting a Vulkan vector wider than four lanes."""
+function lower_packed_half_extracts!(mod::LLVM.Module)
+    casts = LLVM.BitCastInst[]
+    for fn in mod.functions, block in fn.blocks, inst in block.instructions
+        inst isa LLVM.BitCastInst || continue
+        dst = inst.value_type
+        dst isa LLVM.VectorType && dst.length > 4 && dst.element_type == LLVM.HalfType() || continue
+        src = inst.operands[1].value_type
+        src isa LLVM.VectorType && src.length <= 4 && src.element_type == LLVM.Int32Type() || continue
+        push!(casts, inst)
+    end
+    isempty(casts) && return nothing
+    LLVM.@dispose builder=LLVM.IRBuilder() begin
+        for inst in casts
+            data = inst.operands[1]
+            uses = unique([LLVM.user(use) for use in LLVM.uses(inst)])
+            all(use -> use isa LLVM.ExtractElementInst && use.operands[2] isa LLVM.ConstantInt &&
+                       0 <= convert(Int, use.operands[2]) < inst.value_type.length, uses) || continue
+            # The Vulkan data layout is little-endian: each word contains the
+            # lower-indexed half in bits 0–15 and the next in bits 16–31.
+            for use in uses
+                i = convert(Int, use.operands[2])
+                LLVM.position!(builder, LLVM.before(use))
+                word = LLVM.extract_element!(builder, data, LLVM.ConstantInt(LLVM.Int32Type(), i ÷ 2))
+                bits = iseven(i) ? word : LLVM.lshr!(builder, word, LLVM.ConstantInt(LLVM.Int32Type(), 16))
+                half = LLVM.bitcast!(builder, LLVM.trunc!(builder, bits, LLVM.Int16Type()), LLVM.HalfType())
+                LLVM.replace_uses!(use, half)
+                LLVM.erase!(use)
+            end
+            LLVM.erase!(inst)
+        end
+    end
+    return nothing
+end

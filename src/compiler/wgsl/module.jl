@@ -75,7 +75,7 @@ function location_attribute(p::WGSLPrinter, id::UInt32, varying::Bool)
 end
 
 """Declare the module-scope variables and collect the entry point's interface."""
-function declare_globals!(p::WGSLPrinter; flip_y::Bool)
+function declare_globals!(p::WGSLPrinter; flip_y::Bool, matrix_subgroups::Bool = false)
     params = String[]
     model = executionmodel(p)
     for g in p.m.globals
@@ -88,6 +88,9 @@ function declare_globals!(p::WGSLPrinter; flip_y::Bool)
                 name = "lava_in$id"
                 attr = location_attribute(p, id, model == ExecModel.Fragment)
                 push!(params, "$attr $name: $(wgsl(p, type))")
+            elseif model == ExecModel.GLCompute && matrix_subgroups && bi[1] == BuiltIn.SubgroupId
+                name = "subgroup_id"
+                builtinparam!(p, params, name, wgsl(p, type))
             elseif model == ExecModel.GLCompute && haskey(WGSL_DERIVED_BUILTINS, bi[1])
                 p.builtins[id] = derivedbuiltin!(p, params, bi[1])
                 continue
@@ -138,7 +141,7 @@ function declare_globals!(p::WGSLPrinter; flip_y::Bool)
             space = storage == 4 ? "workgroup" : "private"
             # WebGPU zero-initializes workgroup memory, and WGSL allows no initializer there.
             init = (storage == 6 && length(g.operands) >= 4) ? " = $(value(p, operand(g, 4)))" : ""
-            T = id in p.atomics ? atomictype(p, type) : wgsl(p, type)
+            T = matrix_workgroup_type(p, id, type)
             line!(p, "var<$space> $name: $T$init;")
             p.refs[id] = name
         else
@@ -226,7 +229,7 @@ function write_wgsl_body(out::IO, lines, bindings, types)
 end
 
 """
-    spirv_to_wgsl(words; heaps = 1, linear = false, flip_y = true) -> String
+    spirv_to_wgsl(words; heaps = 1, linear = false, flip_y = true, matrix_subgroup_width = 0) -> String
 
 WGSL for a compute, vertex or fragment module of Lava's WebGPU target, on a device with `heaps` heaps
 (at most `WEBGPU_MAX_HEAPS`), bound after the module's array of heaps' binding.
@@ -240,21 +243,33 @@ a KernelInterface one reads its ids straight from the builtins.
 
 Vertex entry points mirror clip Y by default, preserving Lava's Y-down
 convention in a WebGPU viewport. A draw with a flipped viewport disables this.
+
+A positive `matrix_subgroup_width` certifies that a generated matrix kernel's
+control flow and matrix operands are subgroup-uniform at that device width.
+This permits subgroup-specific offsets on browsers that check uniformity at
+workgroup scope.
 """
 function spirv_to_wgsl(words::AbstractVector{UInt32}; heaps::Integer = 1, linear::Bool = false,
-                       flip_y::Bool = true)
+                       flip_y::Bool = true, matrix_subgroup_width::Int = 0)
     1 <= heaps <= WEBGPU_MAX_HEAPS || throw(ArgumentError("$heaps heaps; a module binds 1 to $WEBGPU_MAX_HEAPS"))
-    return persisted_wgsl(words, heaps, linear, flip_y) do
-        print_wgsl(words, heaps, linear, flip_y)
+    return persisted_wgsl(words, heaps, linear, flip_y, matrix_subgroup_width) do
+        print_wgsl(words, heaps, linear, flip_y, matrix_subgroup_width)
     end
 end
 
-function print_wgsl(words, heaps, linear, flip_y)
+function print_wgsl(words, heaps, linear, flip_y, matrix_subgroup_width = 0)
     m = SpvModule(words)
+    uses_matrices = any(t -> t isa SpvCooperativeMatrix, values(m.types))
+    ls = m.local_size
+    matrix_subgroups = !iszero(matrix_subgroup_width)
+    if matrix_subgroups
+        uses_matrices && ls[2:3] == (1, 1) && 0 < matrix_subgroup_width < ls[1] &&
+            ls[1] % matrix_subgroup_width == 0 || refuse("invalid matrix subgroup width for workgroup $ls")
+    end
     p = WGSLPrinter(m, IOBuffer(), 0, Dict(), Dict(), Dict(), Dict(), false, false, false, false, Set{UInt32}(),
                     Dict{UInt32, UInt32}(), Set{UInt32}(), Int(heaps), UInt32(0),
                     Dict{UInt32, Tuple{String, String}}(), Set{String}(), String[], Set{UInt32}(),
-                    String[], UInt32(0))
+                    String[], UInt32(0), uses_matrices ? matrix_workgroup_arrays(m) : Dict(), Dict(), Dict())
     model = executionmodel(p)
     model in (ExecModel.GLCompute, ExecModel.Vertex, ExecModel.Fragment) ||
         refuse("entry point of execution model $model")
@@ -269,8 +284,17 @@ function print_wgsl(words, heaps, linear, flip_y)
 
     # Declarations first into their own buffer: they decide which enables are needed.
     declare_structs!(p)
-    params = declare_globals!(p; flip_y)
-    compute && uniformloads!(p, fn, params, p.out)
+    params = declare_globals!(p; flip_y, matrix_subgroups)
+    if uses_matrices
+        compute && !iszero(p.heaparray) || refuse("a matrix kernel requires the WebGPU compute heap ABI")
+        # A shared matrix epilogue requires the width used to derive its tile.
+        builtinparam!(p, params, "subgroup_size", "u32")
+        builtinparam!(p, params, "local_invocation_index", "u32")
+        builtinparam!(p, params, "workgroup_id", "vec3<u32>")
+        push!(p.heapops, "store")
+    end
+    compute && uniformloads!(p, fn, params, p.out; single_subgroup = uses_matrices && !matrix_subgroups)
+    coalesce_heap_reads!(p, fn)
     globals = String(take!(p.out))
 
     # The body, so that `assigned` knows every variable it needs.
@@ -285,12 +309,15 @@ function print_wgsl(words, heaps, linear, flip_y)
     bindings = lexical_result_bindings(lines, p.assigned, m.results)
     result_types = Dict(id => wgsl(p, m.typeof[id]) for id in p.assigned)
 
-    ls = m.local_size
-    preamble = linear ? lineargrid!(params, Set(values(p.builtins)), ls) : String[]
+    used = Set(values(p.builtins))
+    uses_matrices && push!(used, "workgroup_id")
+    preamble = linear ? lineargrid!(params, used, ls) : String[]
 
     out = IOBuffer()
     p.uses_f16 && println(out, "enable f16;")
     p.uses_subgroups && println(out, "enable subgroups;")
+    uses_matrices && println(out, "enable chromium_experimental_subgroup_matrix;")
+    matrix_subgroups && println(out, "diagnostic(off, chromium.subgroup_matrix_uniformity);")
     # Subgroup operations act on the invocations that reach them, as in SPIR-V,
     # which is what the kernels assume; WGSL would demand uniform control flow.
     p.uses_subgroups && println(out, "diagnostic(off, subgroup_uniformity);")
@@ -314,6 +341,15 @@ function print_wgsl(words, heaps, linear, flip_y)
     println(out, "fn main($(join(params, ", ")))$result {")
     isempty(p.outputs) || println(out, "    var lava_out: LavaOutput;")
     foreach(l -> println(out, "    ", l), preamble)
+    if uses_matrices
+        width = matrix_subgroups ? matrix_subgroup_width : prod(ls)
+        println(out, "    if (subgroup_size != $(width)u) {")
+        println(out, "        if (local_invocation_index == 0u && all(workgroup_id == vec3<u32>(0u))) {")
+        println(out, "            lava_heap_store(0u, 0u, 1u);")
+        println(out, "        }")
+        println(out, "        return;")
+        println(out, "    }")
+    end
     foreach(l -> println(out, "    ", l), p.derived)
     for l in fn.locals
         id = operand(l, 2)

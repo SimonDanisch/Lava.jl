@@ -42,6 +42,13 @@ struct SpvVector <: SpvType
     elem::UInt32
     n::Int
 end
+struct SpvCooperativeMatrix <: SpvType
+    elem::UInt32
+    scope::Int
+    rows::Int
+    columns::Int
+    use::Int
+end
 struct SpvImage <: SpvType end
 struct SpvSampledImage <: SpvType end
 struct SpvArray <: SpvType
@@ -130,7 +137,7 @@ end
 const SPV_TYPED_RESULT = Set{UInt16}([
     1, 12, 57, 59, 61, 65, 66, 67, 70, 77, 78, 79, 80, 81, 82, 83, 87,
     109:126..., 126:205..., 207, 208, 209, 227, 229:242..., 245,
-    333:366..., 4431, 4450, 4451, 4452, 6035, 5614, 5615])
+    333:366..., 4431, 4450, 4451, 4452, 4457, 4459, 6035, 5614, 5615])
 
 function SpvModule(words::AbstractVector{UInt32})
     words[1] == 0x07230203 || error("not a SPIR-V module (magic $(repr(words[1])))")
@@ -164,7 +171,7 @@ function SpvModule(words::AbstractVector{UInt32})
             if operand(inst, 2) == 17                # LocalSize
                 m.local_size = (Int(operand(inst, 3)), Int(operand(inst, 4)), Int(operand(inst, 5)))
             end
-        elseif 19 <= op <= 33
+        elseif 19 <= op <= 33 || op == 4456         # OpTypeCooperativeMatrixKHR
             readtype!(m, inst)
         elseif op in (41, 42, 43, 44, 46)
             readconstant!(m, inst)
@@ -232,6 +239,9 @@ function readtype!(m::SpvModule, inst::SpvInst)
         SpvPointer(operand(inst, 2), operand(inst, 3))
     elseif op == 33
         SpvFunctionType(operand(inst, 2), inst.operands[3:end])
+    elseif op == 4456
+        scope, rows, columns, use = map(i -> Int((m.constants[i]::SpvScalar).bits), inst.operands[3:6])
+        SpvCooperativeMatrix(operand(inst, 2), scope, rows, columns, use)
     else
         error("SPIR-V type opcode $op has no WGSL form")
     end

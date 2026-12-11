@@ -118,6 +118,8 @@ import KernelInterface as KI
 # subtracted here and nowhere else.
 const KI_SHFL_TYPES = (Float32, Float64, Int32, UInt32, Int64, UInt64)
 
+@lava_device_override @inline KI.sub_group_any(pred::Bool) = subgroup_any(pred)
+
 for T in KI_SHFL_TYPES
     @eval @lava_device_override @inline KI.shfl(val::$T, lane::Integer) =
         subgroup_shuffle(val, lane - one(lane))

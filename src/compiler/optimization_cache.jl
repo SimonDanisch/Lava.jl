@@ -116,6 +116,13 @@ function relocation_entry(inputs, record::GPUCompiler.Relocation)
 end
 restored_target(inputs, record) = record.input == 0 ? record.target : inputs[record.input].target
 
+external_method_relocation(target) = false
+function external_method_relocation(target::GPUCompiler.JuliaValueRef)
+    value = target.value
+    method = value isa Core.MethodInstance ? value.def : value
+    return method isa Method && isdefined(method, :external_mt)
+end
+
 function optimize_uncached!(job::LavaCompilerJob, mod::LLVM.Module, relocs::GPUCompiler.Relocations; opt_level)
     return invoke(GPUCompiler.optimize!, Tuple{GPUCompiler.CompilerJob,LLVM.Module,GPUCompiler.Relocations},
                   job, mod, relocs; opt_level)
@@ -130,6 +137,10 @@ function GPUCompiler.optimize!(job::LavaCompilerJob, mod::LLVM.Module,
     settings = [(name, getfield(config, name)) for name in fieldnames(typeof(config)) if name !== :cache_owner]
     current = optimization_symbols(mod)
     inputs = optimization_relocations(current, relocs)
+    # Julia's serializer rejects methods from GPUCompiler's external method
+    # tables. They remain valid inputs to LLVM optimization in this session.
+    any(record -> external_method_relocation(record.target), inputs) &&
+        return optimize_uncached!(job, mod, relocs; opt_level)
     key = ObjCache.keyhash(4, optimization_input(mod),
                           serialized((compiler_identity(), Base.module_build_id(GPUCompiler), settings,
                                       opt_level, optimization_debug_locations(mod), inputs)))
@@ -149,7 +160,8 @@ function GPUCompiler.optimize!(job::LavaCompilerJob, mod::LLVM.Module,
             write(io, mod)
             relocations = [relocation_entry(inputs, record) for record in relocs.records]
             entry = (; bitcode = take!(io), symbols = current, relocations)
-            ObjCache.put!("Lava/optimized-llvm", key, serialized(entry))
+            any(record -> external_method_relocation(record.target), relocations) ||
+                ObjCache.put!("Lava/optimized-llvm", key, serialized(entry))
         end
     else
         @atomic COMPILE_STATS.llvm_hits += 1

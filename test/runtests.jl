@@ -112,7 +112,8 @@ import .SPIRVTestUtils: check, check_not, check_dag, check_sequence, check_count
         include(joinpath(@__DIR__, "test_deterministic_emission.jl"))
         include(joinpath(@__DIR__, "test_narrow_store_into_field.jl"))
         include(joinpath(@__DIR__, "test_push_block_type.jl"))
-        include("test_union_values.jl")
+        include(joinpath(@__DIR__, "test_push_block_member.jl"))
+        include(joinpath(@__DIR__, "test_union_values.jl"))
     end
 
     # ── Tier 2: validation and structure ─────────────────────────────────────

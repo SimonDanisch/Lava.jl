@@ -70,3 +70,40 @@ entry:
         @test !occursin(r"OpLoad %(v2uint|uint|v4uint|ushort) %\w+ Aligned\|NonPrivatePointer 2", dis)
     end
 end
+
+const IR_WORKGROUP_VECTOR_BYTE_STORE = """
+target datalayout = "e-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-G1-n8:16:32:64"
+target triple = "spirv64-unknown-unknown-unknown"
+
+@tile = internal addrspace(3) global [16 x <4 x float>] undef, align 16
+@__spirv_BuiltInLocalInvocationId = external addrspace(7) global <3 x i32>
+
+define void @main() {
+entry:
+  %id = load <3 x i32>, ptr addrspace(7) @__spirv_BuiltInLocalInvocationId, align 16
+  %x = extractelement <3 x i32> %id, i64 0
+  %i = zext i32 %x to i64
+  %byte = shl i64 %i, 2
+  %dest = getelementptr i8, ptr addrspace(3) @tile, i64 %byte
+  store float 1.0, ptr addrspace(3) %dest, align 4
+  ret void
+}
+"""
+
+@testset "dynamic workgroup byte offsets retain the vector component" begin
+    chained = replace(IR_WORKGROUP_VECTOR_BYTE_STORE,
+        "  %dest = getelementptr i8, ptr addrspace(3) @tile, i64 %byte" => """
+          %vector = getelementptr <4 x float>, ptr addrspace(3) @tile, i64 1
+          %dest = getelementptr i8, ptr addrspace(3) %vector, i64 %byte
+        """)
+    for ir in (IR_WORKGROUP_VECTOR_BYTE_STORE, chained)
+        LLVM.Context() do _
+            mod = parse(LLVM.Module, ir)
+            bytes, _ = Lava.emit_spirv_from_llvm(mod, "main", (64, 1, 1))
+            @test Lava.validate_spirv(bytes) === nothing
+            dis = Lava.disassemble_spirv(bytes)
+            component = match(r"(%\w+) = OpUMod\b[^\n]*", dis)
+            @test component !== nothing && occursin(Regex("OpAccessChain %_ptr_Workgroup_float [^\\n]* " * component[1] * "\\b"), dis)
+        end
+    end
+end
