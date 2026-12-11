@@ -116,11 +116,40 @@ function relocation_entry(inputs, record::GPUCompiler.Relocation)
 end
 restored_target(inputs, record) = record.input == 0 ? record.target : inputs[record.input].target
 
-external_method_relocation(target) = false
+external_method_relocation(target) = nothing
 function external_method_relocation(target::GPUCompiler.JuliaValueRef)
     value = target.value
     method = value isa Core.MethodInstance ? value.def : value
-    return method isa Method && isdefined(method, :external_mt)
+    return method isa Method && isdefined(method, :external_mt) ? method : nothing
+end
+
+# Key overlay methods by their table, definition and specialization. Use the
+# same fingerprinting as the inference cache. The optimized entry stores input
+# positions, so a hit takes the live methods from this compile's relocations.
+function optimization_relocation_key(inputs, world)
+    any(record -> external_method_relocation(record.target) !== nothing, inputs) || return inputs
+    isdefined(@__MODULE__, :IRKeyState) || return nothing
+    state = IRKeyState((), world)
+    definitions = Base.IdSet{Method}()
+    records = try
+        map(inputs) do record
+            method = external_method_relocation(record.target)
+            method === nothing && return record
+            table = method.external_mt
+            irkey!(state, (table.module, table.name, record.target.value))
+            if !(method in definitions)
+                push!(definitions, method)
+                source = isdefined(method, :source) ? Base.uncompressed_ast(method) : nothing
+                generator = isdefined(method, :generator) ? method.generator : nothing
+                irkey!(state, (source, generator))
+            end
+            return merge(record, (; target = nothing))
+        end
+    catch e
+        e isa IRKeyUnsupported || rethrow()
+        return nothing
+    end
+    return (records, take!(state.io))
 end
 
 function optimize_uncached!(job::LavaCompilerJob, mod::LLVM.Module, relocs::GPUCompiler.Relocations; opt_level)
@@ -137,13 +166,11 @@ function GPUCompiler.optimize!(job::LavaCompilerJob, mod::LLVM.Module,
     settings = [(name, getfield(config, name)) for name in fieldnames(typeof(config)) if name !== :cache_owner]
     current = optimization_symbols(mod)
     inputs = optimization_relocations(current, relocs)
-    # Julia's serializer rejects methods from GPUCompiler's external method
-    # tables. They remain valid inputs to LLVM optimization in this session.
-    any(record -> external_method_relocation(record.target), inputs) &&
-        return optimize_uncached!(job, mod, relocs; opt_level)
-    key = ObjCache.keyhash(4, optimization_input(mod),
+    relocation_key = optimization_relocation_key(inputs, job.world)
+    relocation_key === nothing && return optimize_uncached!(job, mod, relocs; opt_level)
+    key = ObjCache.keyhash(5, optimization_input(mod),
                           serialized((compiler_identity(), Base.module_build_id(GPUCompiler), settings,
-                                      opt_level, optimization_debug_locations(mod), inputs)))
+                                      opt_level, optimization_debug_locations(mod), relocation_key)))
     found = ObjCache.get("Lava/optimized-llvm", key)
     if found === nothing
         @atomic COMPILE_STATS.llvm_misses += 1
@@ -160,7 +187,8 @@ function GPUCompiler.optimize!(job::LavaCompilerJob, mod::LLVM.Module,
             write(io, mod)
             relocations = [relocation_entry(inputs, record) for record in relocs.records]
             entry = (; bitcode = take!(io), symbols = current, relocations)
-            any(record -> external_method_relocation(record.target), relocations) ||
+            # A new overlay method has no input position to rebind on a hit.
+            any(record -> external_method_relocation(record.target) !== nothing, relocations) ||
                 ObjCache.put!("Lava/optimized-llvm", key, serialized(entry))
         end
     else
