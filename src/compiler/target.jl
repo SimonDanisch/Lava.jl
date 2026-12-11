@@ -140,13 +140,15 @@ GPUCompiler.kernel_state_type(::LavaCompilerJob) = Nothing
 # back-end. Lava emits SPIR-V itself: it lowers `atomicrmw` and `cmpxchg` to the
 # atomic instructions, on PhysicalStorageBuffer pointers, which are address space 0.
 # So these two keep the target's other steps and leave the atomics to the emitter.
-function GPUCompiler.validate_ir(job::LavaCompilerJob, mod::LLVM.Module)
+function GPUCompiler.validate_ir(job::LavaCompilerJob, mod::LLVM.Module, callers=nothing)
     errors = GPUCompiler.IRError[]
     target = job.config.target
-    target.supports_fp16 || append!(errors, GPUCompiler.check_ir_values(mod, LLVM.HalfType()))
-    target.supports_fp64 || append!(errors, GPUCompiler.check_ir_values(mod, LLVM.DoubleType()))
+    # GPUCompiler 2.28 passes caller information for its IR diagnostics.
+    kwargs = callers === nothing ? (;) : (; callers)
+    target.supports_fp16 || append!(errors, GPUCompiler.check_ir_values(mod, LLVM.HalfType(); kwargs...))
+    target.supports_fp64 || append!(errors, GPUCompiler.check_ir_values(mod, LLVM.DoubleType(); kwargs...))
     target.supports_bfloat16 ||
-        append!(errors, GPUCompiler.check_ir_values(mod, LLVM.BFloatType()))
+        append!(errors, GPUCompiler.check_ir_values(mod, LLVM.BFloatType(); kwargs...))
     return errors
 end
 
