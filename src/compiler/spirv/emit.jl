@@ -833,8 +833,37 @@ function function_parameter_type!(state::SPIRVEmitterState, param::LLVM.Argument
         # of its types carries one.
         pointee = @something get_pointee_type(state.type_ctx.ptm, param)
         ensure_array_stride_decoration!(state, id, pointee)
+        stride_member_pointers!(state, pointee, Set{LLVM.LLVMType}())
     end
     return id
+end
+
+"""
+    stride_member_pointers!(state, ty, seen)
+
+`ensure_array_stride_decoration!` on every pointer member reachable in the type `ty`: in
+nested structs and arrays, and in what each pointer member points to. These types are part
+of a signature whose parameter points to `ty`, which is how a kernel argument read in place
+reaches a helper, and the object that indexes such a member decorates its type while the
+caller's does not: spirv-link refused the two as "Type mismatch on symbol" (DNNKernels'
+`q8reduce_kernel!`, its arrays' data pointers).
+"""
+stride_member_pointers!(::SPIRVEmitterState, ::LLVM.LLVMType, seen) = nothing
+stride_member_pointers!(state::SPIRVEmitterState, ty::LLVM.ArrayType, seen) =
+    stride_member_pointers!(state, LLVM.element_type(ty), seen)
+function stride_member_pointers!(state::SPIRVEmitterState, ty::LLVM.StructType, seen)
+    ty in seen && return nothing
+    push!(seen, ty)
+    for (i, member) in enumerate(LLVM.elements(ty))
+        if member isa LLVM.PointerType
+            pointee = struct_ptr_member_pointee(state.type_ctx, ty, i - 1)
+            ensure_array_stride_decoration!(state, map_struct_ptr_member!(state.type_ctx, ty, i - 1, member), pointee)
+            stride_member_pointers!(state, pointee, seen)
+        else
+            stride_member_pointers!(state, member, seen)
+        end
+    end
+    return nothing
 end
 
 """

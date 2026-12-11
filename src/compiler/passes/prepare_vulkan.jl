@@ -2894,6 +2894,18 @@ function fix_alloca_type_mismatched_stores!(mod::LLVM.Module, dl)
                             for idx in elem_gep_indices
                                 push!(idx_values, LLVM.ConstantInt(LLVM.IntType(32), idx))
                             end
+                            # An element that only wraps the stored type at offset 0 ([1 x T], {T}: a
+                            # closure captured by a KernelAbstractions kernel, s161 WaterLily): index into
+                            # it. A bitcast between aggregates is invalid LLVM and became an invalid
+                            # SPIR-V `OpBitcast %[1 x T] %T`.
+                            while store_ty != elem_ty && !(store_ty isa LLVM.PointerType)
+                                inner = elem_ty isa LLVM.ArrayType && elem_ty.length == 1 ? elem_ty.element_type :
+                                        elem_ty isa LLVM.StructType && length(elem_ty.elements) == 1 ? first(elem_ty.elements) :
+                                        nothing
+                                (inner === nothing || llvm_type_size(inner) != store_size) && break
+                                push!(idx_values, LLVM.ConstantInt(LLVM.IntType(32), 0))
+                                elem_ty = inner
+                            end
                             field_ptr = LLVM.gep!(builder, alloca_ty, alloca, idx_values, "store_fix_gep")
 
                             if store_ty == elem_ty
@@ -3848,6 +3860,16 @@ function flatten_with_dl!(result, path, ty::LLVM.LLVMType, base_offset, ::LLVM.D
 end
 
 """
+    keepmask(nbytes, at) -> UInt64
+
+The bits of a scalar field that a store of `nbytes` bytes at byte `at` of it leaves
+alone: the read-modify-write that lowers a narrower store into a wider field keeps these
+and ORs the stored value into the rest. An `i32` written into half of a pointer clears 32
+bits, not 8.
+"""
+keepmask(nbytes::Integer, at::Integer) = ~(((UInt64(1) << (8 * nbytes)) - UInt64(1)) << (8 * at))
+
+"""
     decompose_typepun_gep_loads!(mod, dl)
 
 Decompose type-punning loads through GEPs into struct allocas.
@@ -4262,20 +4284,23 @@ function decompose_typepun_gep_loads!(mod::LLVM.Module, dl::LLVM.DataLayout)
                     elem_size = llvm_type_size(elem_ty)
                     store_size = div(store_ty.width, 8)
 
-                    # Handle byte-GEP stores (gep i8, ptr %struct_alloca, <offset>)
+                    # Handle byte-GEP stores (gep i8, ptr %struct_alloca, <offset>) that
+                    # land inside one scalar field: a byte, or a piece of a wider field,
+                    # as the upper half of a pointer that a memcpy copies in 4-byte
+                    # pieces. A store that covers whole fields is split below.
+                    containing = nothing
                     if src_ty isa LLVM.IntegerType && src_ty.width == 8 &&
-                       (alloca_ty isa LLVM.StructType || alloca_ty isa LLVM.ArrayType) &&
-                       elem_size == store_size
-                        all_fields = fields(alloca_ty)
-                        containing = nothing
-                        for (path, fty, foff) in all_fields
+                       (alloca_ty isa LLVM.StructType || alloca_ty isa LLVM.ArrayType)
+                        for (path, fty, foff) in fields(alloca_ty)
                             fsz = llvm_type_size(fty)
-                            if gep_byte_off >= foff && gep_byte_off < foff + fsz
+                            if gep_byte_off >= foff && gep_byte_off + store_size <= foff + fsz &&
+                               (store_size == 1 || store_size < fsz)
                                 containing = (path, fty, foff)
                                 break
                             end
                         end
-                        containing === nothing && continue
+                    end
+                    if containing !== nothing
                         cpath, cfty, cfoff = containing
                         byte_within_field = gep_byte_off - cfoff
 
@@ -4287,7 +4312,7 @@ function decompose_typepun_gep_loads!(mod::LLVM.Module, dl::LLVM.DataLayout)
                             end
                             field_ptr = LLVM.gep!(builder, alloca_ty, alloca, idx_values, "typepun_gep")
 
-                            # Read-modify-write: load field, replace byte, store back
+                            # Read-modify-write: load field, replace the stored bytes, store back
                             field_val = LLVM.load!(builder, cfty, field_ptr, "typepun_load")
                             field_bits = llvm_type_size(cfty) * 8
                             int_val = if cfty isa LLVM.IntegerType
@@ -4296,7 +4321,7 @@ function decompose_typepun_gep_loads!(mod::LLVM.Module, dl::LLVM.DataLayout)
                                 LLVM.bitcast!(builder, field_val, LLVM.IntType(field_bits), "typepun_cast")
                             end
 
-                            # Create mask and insert byte
+                            # Create mask and insert the stored bytes
                             byte_val = if store_ty.width < field_bits
                                 LLVM.zext!(builder, store_val, LLVM.IntType(field_bits), "typepun_zext")
                             else
@@ -4306,8 +4331,8 @@ function decompose_typepun_gep_loads!(mod::LLVM.Module, dl::LLVM.DataLayout)
                                 shift = LLVM.ConstantInt(LLVM.IntType(field_bits), byte_within_field * 8)
                                 byte_val = LLVM.shl!(builder, byte_val, shift, "typepun_shl")
                             end
-                            mask_val = ~(UInt64(0xFF) << (byte_within_field * 8))
-                            mask = LLVM.ConstantInt(LLVM.IntType(field_bits), mask_val % UInt64)
+                            mask = LLVM.ConstantInt(LLVM.IntType(field_bits),
+                                                    keepmask(store_size, byte_within_field))
                             masked = LLVM.and!(builder, int_val, mask, "typepun_mask")
                             merged = LLVM.or!(builder, masked, byte_val, "typepun_merge")
 
@@ -4448,9 +4473,9 @@ function decompose_typepun_gep_loads!(mod::LLVM.Module, dl::LLVM.DataLayout)
                                     byte_val = LLVM.shl!(builder, byte_val, shift, "typepun_shl")
                                 end
 
-                                # Mask: clear the byte position
-                                mask_val = ~(UInt64(0xFF) << (byte_within * 8))
-                                mask = LLVM.ConstantInt(LLVM.IntType(field_bits), mask_val % UInt64)
+                                # Mask: clear the bytes the store writes
+                                mask = LLVM.ConstantInt(LLVM.IntType(field_bits),
+                                                        keepmask(store_size, byte_within))
                                 masked = LLVM.and!(builder, int_val, mask, "typepun_mask")
                                 merged = LLVM.or!(builder, masked, byte_val, "typepun_merge")
 

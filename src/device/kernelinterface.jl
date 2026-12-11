@@ -195,10 +195,7 @@ push!(KNOWN_INTRINSICS, "_lava_sdot4x8")
 #
 # Its own memory per call site (`lava_alloc_shared`), which is KI's contract and what
 # `KA.@localmem` lowers to.
-@lava_device_override @inline function KI.localmemory(::Type{T}, ::Val{Dims}) where {T, Dims}
-    N = prod(Dims)
-    LavaSharedArray{T, Dims}(lava_alloc_shared(T, Val(N)), N)
-end
+@lava_device_override @inline KI.localmemory(::Type{T}, dims::Val) where {T} = sharedarray(T, dims)
 
 # ── Printing ────────────────────────────────────────────────────────────────
 #

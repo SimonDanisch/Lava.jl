@@ -61,12 +61,13 @@ const LAVA_SOURCES = [
     "compiler/passes/odd_integers.jl", "compiler/passes/private_arguments.jl",
     "compiler/passes/readonly_loads.jl", "compiler/passes/argument_merges.jl",
     "compiler/passes/pointer_phis.jl", "compiler/passes/bounded_stores.jl",
+    "compiler/passes/union_returns.jl",
     "device/math.jl", "device/math_f64.jl", "device/quirks.jl",
     "device/ray_query_intrinsics.jl", "device/gfx_intrinsics.jl", "device/printf.jl",
     "device/atomics.jl", "device/subgroup.jl",
     "device/coopmat_intrinsics.jl", "device/tensor_intrinsics.jl",
-    "device/kernelinterface.jl", "device/heap.jl", "device/devicearray.jl", "device/constarray.jl",
-    "device/bounded_memory.jl", "device/sharedmemory.jl", "device/ndrange.jl",
+    "device/kernelinterface.jl", "device/heap.jl", "device/unionarrays.jl", "device/devicearray.jl",
+    "device/constarray.jl", "device/bounded_memory.jl", "device/sharedmemory.jl", "device/ndrange.jl",
 ]
 
 # The runtime's entry points into the driver. Naming any of these is the failure

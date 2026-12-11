@@ -977,7 +977,7 @@ function emit_llvm_type!(ctx::SPIRVTypeContext, ty::LLVM.StructType)
             push!(member_spirv_ids, map_type!(ctx, mt))
         end
     end
-    return emit_type_struct!(ctx.mod, member_spirv_ids)
+    return emit_type_struct!(ctx.mod, member_spirv_ids; name = LLVM.isliteral(ty) ? "" : LLVM.name(ty))
 end
 
 function emit_llvm_type!(ctx::SPIRVTypeContext, ty::LLVM.VectorType)

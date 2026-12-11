@@ -93,6 +93,22 @@ function copyinto!(select::LLVM.SelectInst, argument, copy::LocalCopy)
     end
     return n
 end
+# The same for operand `i` of a call, the choice a helper's parameter makes among its calls.
+function copyinto!(call::LLVM.CallInst, i::Int, argument, copy::LocalCopy)
+    v = LLVM.operands(call)[i]
+    argument(v) || return 0
+    LLVM.operands(call)[i] = copy(v, call)
+    return 1
+end
+
+"""The calls of `fn`, those that call it rather than pass it."""
+calls(fn::LLVM.Function) =
+    LLVM.CallInst[LLVM.user(u) for u in LLVM.uses(fn)
+                  if LLVM.user(u) isa LLVM.CallInst && LLVM.called_operand(LLVM.user(u)) == fn]
+
+"""The first instruction of the function `inst` is in, where its locals go."""
+functionentry(inst::LLVM.Instruction) =
+    first(LLVM.instructions(first(LLVM.blocks(LLVM.parent(LLVM.parent(inst))))))
 
 """
     copy_merged_arguments!(mod, kernel, slots) -> Int
@@ -100,8 +116,11 @@ end
 Give every phi or select of `kernel`, and of the helpers it passes arguments to, that
 chooses between a pointer into an argument's bytes and one into a local (`privateobject`) a local copy of the argument's object where
 it chooses the argument's: at the end of the edge that brings it, before the select. The
-object is what the local is, the member at the local's offset. Returns how many copies it
-made.
+object is what the local is, the member at the local's offset. A helper's pointer
+parameter is such a choice too, made by its calls: Lava's `cartesian_at` gets
+KernelAbstractions' iteration space, an argument, from one call and a `CartesianIndices`
+the kernel built from another. Each call that passes the argument's bytes passes a local
+copy, made before the call. Returns how many copies it made.
 """
 function copy_merged_arguments!(mod::LLVM.Module, kernel::LLVM.Function, slots::Vector{ArgumentSlot})
     push = get(LLVM.globals(mod), "__push_constants", nothing)
@@ -122,6 +141,24 @@ function copy_merged_arguments!(mod::LLVM.Module, kernel::LLVM.Function, slots::
                 alloca, offset = object
                 T = typeat(LLVM.LLVMType(LLVM.API.LLVMGetAllocatedType(alloca)), offset, dl)
                 copies += copyinto!(merge, argument, LocalCopy(builder, entry, T, Int(LLVM.API.LLVMGetAlignment(alloca))))
+            end
+        end
+        for fn in LLVM.functions(mod)
+            isempty(LLVM.blocks(fn)) && continue
+            sites = calls(fn)
+            isempty(sites) && continue
+            for (i, param) in enumerate(LLVM.parameters(fn))
+                param.value_type isa LLVM.PointerType || continue
+                passed = [LLVM.operands(call)[i] for call in sites]
+                any(argument, passed) || continue
+                at = findfirst(v -> privateobject(v, dl) !== nothing, passed)
+                at === nothing && continue
+                alloca, offset = privateobject(passed[at], dl)
+                T = typeat(LLVM.LLVMType(LLVM.API.LLVMGetAllocatedType(alloca)), offset, dl)
+                align = Int(LLVM.API.LLVMGetAlignment(alloca))
+                for call in sites
+                    copies += copyinto!(call, i, argument, LocalCopy(builder, functionentry(call), T, align))
+                end
             end
         end
     end

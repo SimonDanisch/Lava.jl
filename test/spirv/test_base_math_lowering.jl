@@ -104,6 +104,9 @@ end
             d, _ = compile_and_disasm(f, tt)
             @test isempty(minmax_selects(d))
             @test occursin("OpIsNan", d)
+            if f !== bl_clamp_int!
+                @test !occursin(r"OpF(?:Ord|Unord)\w+", d)
+            end
             @test !any(op -> ext(d, op), ("FClamp", "NClamp", "FMin", "FMax", "NMin", "NMax"))
         end
         f, _ = compile_and_disasm(bl_clamp_fast!, Tuple{A, A, A, A})

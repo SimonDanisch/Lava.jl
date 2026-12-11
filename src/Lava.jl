@@ -101,6 +101,7 @@ include("compiler/passes/bounded_stores.jl")  # Shaders.bounded_store! as a sele
 include("compiler/passes/exact_narrowing.jl")
 include("compiler/passes/wide_division.jl")
 include("compiler/passes/odd_integers.jl")
+include("compiler/passes/union_returns.jl")    # isbits-union returns: the null box pointer folded away
 include("compiler/passes/pointer_phis.jl")     # merges of pointers into one array, as index merges (WebGPU)
 
 # The GPUCompiler target, the entry wrapper and the compilation pipeline.
@@ -131,6 +132,7 @@ include("device/gfx_intrinsics.jl")         # graphics builtins and stage I/O
 include("device/printf.jl")                 # @lava_printf through NonSemantic.DebugPrintf
 include("runtime/intrinsics.jl")
 include("device/heap.jl")                  # HeapPtr: memory on WebGPU
+include("device/unionarrays.jl")            # UnionPtr: elements of isbits-union type
 include("device/devicearray.jl")            # PointerArray and its device aliases
 include("device/constarray.jl")             # Const: a LavaDeviceArray the kernel only reads
 include("device/bounded_memory.jl")         # bounds-checked stores, a selection after structurization

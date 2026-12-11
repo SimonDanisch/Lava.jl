@@ -180,3 +180,97 @@ end
     nd = (n1, Base.tail(Dims)...)
     return LavaSharedArray{T, nd}(reinterpret(Core.LLVMPtr{T, 3}, a.ptr), prod(nd))
 end
+
+# ── Workgroup memory of isbits-union elements ──
+#
+# Not laid out as in device memory (`device/unionarrays.jl`): one workgroup array per
+# member that has bytes, each of its own type, and one of selector bytes. Elements of
+# different members never share memory, so no access reinterprets another type's bytes.
+# Laid out as device memory, the elements were a byte array that an `Int32` or `Float32`
+# member reached through an `OpBitcast` of the Workgroup pointer, and NVIDIA's compiler
+# (620.73.04) crashed creating the pipeline of a kernel that copied union values through
+# it (AcceleratedKernels' merge sort of union keys); typed arrays compile there. The cost
+# is memory: the members' sizes add up.
+
+"""
+    UnionSharedArray{T,Dims,M}
+
+Workgroup memory of `prod(Dims)` isbits-union elements `T`: `members`, for each member
+of `T` in `Base.uniontypes(T)` order the pointer to its array (`nothing` for a
+singleton), and `selectors`, which member each element is.
+"""
+struct UnionSharedArray{T, Dims, M<:Tuple}
+    members::M
+    selectors::Core.LLVMPtr{UInt8, 3}
+    len::Int
+end
+
+"""
+    sharedarray(T, Val(Dims))
+
+Workgroup memory for an array of `T` of shape `Dims`, its own per call site: a
+`LavaSharedArray`, or for isbits-union elements a `UnionSharedArray`.
+"""
+@inline @generated function sharedarray(::Type{T}, ::Val{Dims}) where {T, Dims}
+    N = prod(Dims)
+    Base.isbitsunion(T) || return :(LavaSharedArray{T, Dims}(lava_alloc_shared(T, Val($N)), $N))
+    members = [Base.issingletontype(S) ? :nothing : :(lava_alloc_shared($S, Val($N)))
+               for S in Base.uniontypes(T)]
+    return quote
+        members = ($(members...),)
+        UnionSharedArray{T, Dims, typeof(members)}(members, lava_alloc_shared(UInt8, Val($N)), $N)
+    end
+end
+
+"""Element `i` of `a`: its selector, then the member array it names."""
+@inline @generated function unionref(a::UnionSharedArray{T}, i::Integer) where {T}
+    members = Base.uniontypes(T)
+    member(k) = Base.issingletontype(members[k]) ? QuoteNode(members[k].instance) :
+                                                   :(unsafe_load(a.members[$k], i))
+    ex = member(length(members))
+    for k in length(members)-1:-1:1
+        ex = :(selector == $(UInt8(k - 1)) ? $(member(k)) : $ex)
+    end
+    return quote
+        selector = unsafe_load(a.selectors, i)
+        $ex
+    end
+end
+
+"""Store `x`, a member of `T`, as element `i` of `a`."""
+@inline function unionset!(a::UnionSharedArray{T}, x::S, i::Integer) where {T, S}
+    k = selector(T, S)
+    Base.issingletontype(S) || unsafe_store!(a.members[k + 1], x, i)
+    unsafe_store!(a.selectors, k, i)
+    return nothing
+end
+
+Base.@propagate_inbounds function Base.getindex(a::UnionSharedArray, i::Integer)
+    @boundscheck (1 <= i <= a.len || throw(BoundsError(a, i)))
+    unionref(a, i)
+end
+
+Base.@propagate_inbounds function Base.setindex!(a::UnionSharedArray{T}, v, i::Integer) where {T}
+    @boundscheck (1 <= i <= a.len || throw(BoundsError(a, i)))
+    unionset!(a, convert(T, v), i)
+    return v
+end
+
+Base.@propagate_inbounds function Base.getindex(a::UnionSharedArray{T, Dims},
+                                                 i1::Integer, i2::Integer, Irest::Integer...) where {T, Dims}
+    lin = lava_shared_linear(Dims, (i1, i2, Irest...))
+    @boundscheck (1 <= lin <= a.len || throw(BoundsError(a, (i1, i2, Irest...))))
+    unionref(a, lin)
+end
+
+Base.@propagate_inbounds function Base.setindex!(a::UnionSharedArray{T, Dims}, v,
+                                                 i1::Integer, i2::Integer, Irest::Integer...) where {T, Dims}
+    lin = lava_shared_linear(Dims, (i1, i2, Irest...))
+    @boundscheck (1 <= lin <= a.len || throw(BoundsError(a, (i1, i2, Irest...))))
+    unionset!(a, convert(T, v), lin)
+    return v
+end
+
+Base.length(a::UnionSharedArray) = a.len
+Base.size(::UnionSharedArray{T, Dims}) where {T, Dims} = Dims
+Base.eltype(::UnionSharedArray{T}) where {T} = T

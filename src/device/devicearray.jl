@@ -27,9 +27,10 @@
 
 Device-side array whose pointer type controls how loads, stores, and atomics
 access memory. `Ptr{T}` holds a device address and `HeapPtr{T}` addresses a
-WebGPU heap.
+WebGPU heap. Elements of an isbits-union type `T` are at a `UnionPtr{T}`, their
+bytes and selectors in device memory.
 """
-struct PointerArray{T,N,P<:Union{Ptr{T},HeapPtr{T}}} <: GPUArrays.AbstractDeviceArray{T,N}
+struct PointerArray{T,N,P<:Union{Ptr{T},HeapPtr{T},UnionPtr{T}}} <: GPUArrays.AbstractDeviceArray{T,N}
     ptr::P
     dims::NTuple{N,Int}
 end
@@ -40,8 +41,13 @@ const LavaDeviceArray{T,N} = PointerArray{T,N,Ptr{T}}
 """A device array backed by a WebGPU heap pointer."""
 const HeapDeviceArray{T,N} = PointerArray{T,N,HeapPtr{T}}
 
+"""A device array of isbits-union elements, backed by their bytes and selectors in device memory."""
+const UnionDeviceArray{T,N} = PointerArray{T,N,UnionPtr{T}}
+
 LavaDeviceArray(ptr::Ptr{T}, dims::NTuple{N,Int}) where {T,N} = PointerArray(ptr, dims)
 HeapDeviceArray(ptr::HeapPtr{T}, dims::NTuple{N,Int}) where {T,N} = PointerArray(ptr, dims)
+UnionDeviceArray(ptr::UnionPtr{T}, dims::NTuple{N,Int}) where {T,N} =
+    PointerArray{T,N,UnionPtr{T}}(ptr, dims)
 
 Base.size(a::PointerArray) = a.dims
 Base.pointer(a::PointerArray) = a.ptr

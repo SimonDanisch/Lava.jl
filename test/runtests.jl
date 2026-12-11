@@ -99,6 +99,8 @@ import .SPIRVTestUtils: check, check_not, check_dag, check_sequence, check_count
         include(joinpath(@__DIR__, "test_phi_pointee_recovery.jl"))
         include(joinpath(@__DIR__, "test_byte_step_before_typed_gep.jl"))
         include(joinpath(@__DIR__, "test_stride_addresses.jl"))
+        include(joinpath(@__DIR__, "test_strided_byte_gep.jl"))
+        include(joinpath(@__DIR__, "test_wrapper_store.jl"))
         include(joinpath(@__DIR__, "test_pointer_select_storage.jl"))
         include(joinpath(@__DIR__, "test_retype_float_lanes.jl"))
         include(joinpath(@__DIR__, "test_retype_word_lanes.jl"))
@@ -108,6 +110,9 @@ import .SPIRVTestUtils: check, check_not, check_dag, check_sequence, check_count
         include(joinpath(@__DIR__, "test_workgroup_component_access.jl"))
         include(joinpath(@__DIR__, "test_argument_loads.jl"))
         include(joinpath(@__DIR__, "test_deterministic_emission.jl"))
+        include(joinpath(@__DIR__, "test_narrow_store_into_field.jl"))
+        include(joinpath(@__DIR__, "test_push_block_type.jl"))
+        include("test_union_values.jl")
     end
 
     # ── Tier 2: validation and structure ─────────────────────────────────────
