@@ -97,7 +97,10 @@ entry:
           %dest = getelementptr i8, ptr addrspace(3) %vector, i64 %byte
         """)
     masked = replace(chained, "shl i64 %i, 2" => "and i64 %i, -4")
-    for ir in (IR_WORKGROUP_VECTOR_BYTE_STORE, chained, masked)
+    byte_array = replace(IR_WORKGROUP_VECTOR_BYTE_STORE,
+        "getelementptr i8, ptr addrspace(3) @tile, i64 %byte" =>
+        "getelementptr [4 x i8], ptr addrspace(3) @tile, i64 %i")
+    for ir in (IR_WORKGROUP_VECTOR_BYTE_STORE, chained, masked, byte_array)
         LLVM.Context() do _
             mod = parse(LLVM.Module, ir)
             bytes, _ = Lava.emit_spirv_from_llvm(mod, "main", (64, 1, 1))
