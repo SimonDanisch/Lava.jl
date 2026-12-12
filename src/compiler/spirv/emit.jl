@@ -4050,6 +4050,13 @@ function logical_byte_array_gep_source(state, source_ty::LLVM.ArrayType, ops)
     array isa LLVM.ArrayType || return source_ty, ops
     element = array.element_type
     dl = state.data_layout
+    # LLVM can express a scalar step into a workgroup vector array as a
+    # single index in byte arrays the size of one component.
+    if length(ops) == 2 && origin === nothing && get_pointer_storage_class(base) == SC.Workgroup &&
+       element isa LLVM.VectorType && LLVM.abi_size(dl, element.element_type) == source_ty.length &&
+       LLVM.abi_size(dl, element) == source_ty.length * element.length
+        return element.element_type, ops
+    end
     LLVM.abi_size(dl, element) == source_ty.length || return source_ty, ops
     length(ops) == 2 && return origin === nothing ? (source_ty, ops) : (element, ops)
     length(ops) == 3 || return source_ty, ops
@@ -4227,18 +4234,11 @@ function emit_gep!(state::SPIRVEmitterState, inst::LLVM.GetElementPtrInst)
         if sc == SC.Workgroup && base_pointee isa LLVM.ArrayType &&
            base_pointee.element_type isa LLVM.VectorType &&
            base_pointee.element_type.element_type == source_ty
-            width = emit_constant_u32!(state.mod, UInt32(base_pointee.element_type.length))
+            vec = base_pointee.element_type
             index = ensure_index_i32!(state, ops[2])
-            u32 = map_type!(state.type_ctx, LLVM.Int32Type())
-            vector_index, component = fresh_id!(state.mod), fresh_id!(state.mod)
-            encode_instruction!(state.mod.functions, Op.OpUDiv, u32, vector_index, index, width)
-            encode_instruction!(state.mod.functions, Op.OpUMod, u32, component, index, width)
-            result = fresh_id!(state.mod)
-            encode_instruction!(state.mod.functions, Op.OpAccessChain, result_ptr_ty,
-                                result, base_id, vector_index, component)
-            state.value_map[inst] = result
+            state.value_map[inst] = component_pointer!(state, base_id, index, vec)
             set_pointee_type!(state.type_ctx.ptm, inst, source_ty; priority=5)
-            state.vector_component_origin[inst] = (base_id, index, base_pointee.element_type)
+            state.vector_component_origin[inst] = (base_id, index, vec)
             return
         end
         if sc != SC.PhysicalStorageBuffer && base_pointee isa LLVM.ArrayType &&
