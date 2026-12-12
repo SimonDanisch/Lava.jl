@@ -111,3 +111,42 @@ using Test,Lava,LLVM
         end
     end
 end
+
+@testset "poison input to a nested private pointer phi" begin
+    LLVM.Context() do ctx
+        ir = """
+        define i64 @choose(i1 %skip, i1 %which, i1 %take) {
+        entry:
+          %a = alloca i64, align 8
+          %b = alloca [2 x float], align 8
+          store i64 11, ptr %a, align 8
+          store [2 x float] [float 1.0, float 2.0], ptr %b, align 8
+          br i1 %skip, label %outer, label %choose
+        choose:
+          br i1 %which, label %defined, label %undefined
+        defined:
+          br label %inner
+        undefined:
+          br label %inner
+        inner:
+          %p = phi ptr [ %b, %defined ], [ poison, %undefined ]
+          br label %outer
+        outer:
+          %q = phi ptr [ %a, %entry ], [ %p, %inner ]
+          br i1 %take, label %read, label %exit
+        read:
+          %v = load i64, ptr %q, align 8
+          ret i64 %v
+        exit:
+          ret i64 0
+        }
+        """
+        mod = parse(LLVM.Module, ir)
+        Lava.lower_phi_select_function_ptrs!(mod)
+        LLVM.verify(mod)
+        lowered = string(mod)
+        @test !occursin("phi ptr", lowered)
+        @test count("phi i64", lowered) == 2
+        @test occursin("[ undef, %undefined ]", lowered)
+    end
+end

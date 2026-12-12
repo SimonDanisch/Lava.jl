@@ -5196,8 +5196,8 @@ Limitations / preconditions enforced before transforming:
 * The alloca's allocated type must equal `access_ty` — we don't
   decompose larger types here (that's `lower_phi_typepunned_loads!`'s
   job for byte-pun chains).
-* `UndefValue` incoming on a phi is allowed (becomes `UndefValue` on
-  the value mirror).
+* `undef` and `poison` pointer inputs to a phi become `undef` inputs to
+  the value mirror because dereferencing either pointer is undefined.
 
 Runs after SROA + the byte-pun phi lowering: at that point SROA has
 already promoted everything it can, so the only remaining
@@ -5416,7 +5416,7 @@ function validate_function_alloca_chain(val::LLVM.Value, access_ty::LLVM.LLVMTyp
         return true
     elseif val isa LLVM.PHIInst
         for (v, _) in val.incoming
-            v isa LLVM.UndefValue && continue
+            v isa Union{LLVM.UndefValue, LLVM.PoisonValue} && continue
             validate_function_alloca_chain(v, access_ty, visited) || return false
         end
         return true
@@ -5522,7 +5522,7 @@ function build_function_ptr_value_mirror!(val::LLVM.Value, access_ty::LLVM.LLVMT
         cache[val] = new_phi   # register before recursion to support cycles
 
         for (incoming_val, pred_bb) in val.incoming
-            if incoming_val isa LLVM.UndefValue
+            if incoming_val isa Union{LLVM.UndefValue, LLVM.PoisonValue}
                 push!(new_phi.incoming, (LLVM.UndefValue(access_ty), pred_bb))
             elseif incoming_val isa Union{LLVM.AllocaInst, LLVM.GetElementPtrInst}
                 # Emit the leaf's load right before pred_bb's terminator so the value
