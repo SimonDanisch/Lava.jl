@@ -31,6 +31,32 @@ using Test, Lava, LLVM
         end
     end
 end
+
+@testset "Generic byte offsets into a private constant table" begin
+    for constant_cast in (true, false)
+        cast = constant_cast ? "" : "%base = addrspacecast ptr addrspace(1) @table to ptr"
+        base = constant_cast ? "addrspacecast (ptr addrspace(1) @table to ptr)" : "%base"
+        LLVM.Context() do ctx
+            mod = parse(LLVM.Module, """
+                @table = private addrspace(1) constant [1 x [2 x float]] [[2 x float] [float 1.0, float 2.0]]
+                @out = internal addrspace(3) global [1 x float] undef
+                define void @main() {
+                entry:
+                  $cast
+                  %pick = load volatile float, ptr addrspace(3) @out
+                  %condition = fcmp ogt float %pick, 0.0
+                  %offset = select i1 %condition, i64 0, i64 4
+                  %ptr = getelementptr inbounds i8, ptr $base, i64 %offset
+                  %value = load float, ptr %ptr
+                  store float %value, ptr addrspace(3) @out
+                  ret void
+                }
+                """)
+            bytes, _ = Lava.emit_spirv_from_llvm(mod, "main", (1, 1, 1))
+            @test Lava.validate_spirv(bytes) === nothing
+        end
+    end
+end
 @testset "Function parameters retain caller container" begin
     for pun in (false, true), offset in (0, 4)
         element = pun ? "i32" : "float"

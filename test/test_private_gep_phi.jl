@@ -150,3 +150,36 @@ end
         @test occursin("[ undef, %undefined ]", lowered)
     end
 end
+
+@testset "load a field after choosing a private pointer" begin
+    LLVM.Context() do ctx
+        ir = """
+        define float @choose(i1 %outer, i1 %inner) {
+        entry:
+          %a = alloca [2 x float]
+          %b = alloca [2 x float]
+          %c = alloca [2 x float]
+          store [2 x float] [float 1.0, float 2.0], ptr %a
+          store [2 x float] [float 3.0, float 4.0], ptr %b
+          store [2 x float] [float 5.0, float 6.0], ptr %c
+          br i1 %outer, label %choose, label %join
+        choose:
+          %inner_ptr = select i1 %inner, ptr %a, ptr %b
+          br label %join
+        join:
+          %ptr = phi ptr [ %c, %entry ], [ %inner_ptr, %choose ]
+          %field = getelementptr inbounds i8, ptr %ptr, i64 4
+          %value = load float, ptr %field
+          ret float %value
+        }
+        """
+        mod = parse(LLVM.Module, ir)
+        Lava.lower_phi_select_function_ptrs!(mod)
+        LLVM.verify(mod)
+        lowered = string(mod)
+        @test !occursin("phi ptr", lowered)
+        @test !occursin("select i1 %inner, ptr", lowered)
+        @test count(r"getelementptr inbounds i8, ptr %[abc], i64 4", lowered) == 3
+        @test occursin("phi float", lowered)
+    end
+end

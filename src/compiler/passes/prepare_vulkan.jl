@@ -5184,7 +5184,8 @@ into a parallel value-level mirror — `phi`/`select` over `Ty` values.
 Select trees read their leaves at the original load, preserving intervening
 writes. Phi chains read in the appropriate predecessors only when no write
 is crossed. The original load is replaced and erased, along with unused
-pointer choices.
+pointer choices. A constant offset after the pointer choice, such as a field
+access on the chosen tuple, applies to each leaf before loading.
 
 Limitations / preconditions enforced before transforming:
 
@@ -5214,7 +5215,15 @@ function lower_phi_select_function_ptrs!(mod::LLVM.Module)
                 for inst in bb.instructions
                     inst isa LLVM.LoadInst || continue
                     (LLVM.volatile(inst) || LLVM.isatomic(inst)) && continue
-                    ptr = inst.operands[1]
+                    address = inst.operands[1]
+                    ptr, displacement = address, 0
+                    if address isa LLVM.GetElementPtrInst
+                        ptr = address.operands[1]
+                        ptr isa Union{LLVM.PHIInst, LLVM.SelectInst} || continue
+                        offset, dynamic = analyze_gep_offset(address, mod.datalayout)
+                        (offset === nothing || !isempty(dynamic)) && continue
+                        displacement = offset
+                    end
                     ptr isa Union{LLVM.PHIInst, LLVM.SelectInst} || continue
                     ptr_ty = ptr.value_type
                     ptr_ty isa LLVM.PointerType || continue
@@ -5225,7 +5234,7 @@ function lower_phi_select_function_ptrs!(mod::LLVM.Module)
                     # Verify ALL leaves of the chain are Function-storage allocas
                     # with the matching allocated type.  Bail otherwise — handling
                     # a partial chain would create a half-promoted load.
-                    if !validate_function_alloca_chain(ptr, access_ty, Set{LLVM.Value}())
+                    if !validate_function_alloca_chain(ptr, access_ty, displacement, Set{LLVM.Value}())
                         continue
                     end
 
@@ -5237,17 +5246,18 @@ function lower_phi_select_function_ptrs!(mod::LLVM.Module)
                         # values. Only phi chains need predecessor-local reads.
                         LLVM.@dispose builder=LLVM.IRBuilder() begin
                             LLVM.position!(builder, insertion_point(inst))
-                            build_function_ptr_select_mirror!(builder, ptr, access_ty, cache)
+                            build_function_ptr_select_mirror!(builder, ptr, access_ty, displacement, cache)
                         end
                     elseif function_ptr_mirror_safe(ptr, inst, Set{Tuple{LLVM.Value,LLVM.Value}}())
-                        build_function_ptr_value_mirror!(ptr, access_ty, cache)
+                        build_function_ptr_value_mirror!(ptr, access_ty, displacement, cache)
                     elseif ptr isa LLVM.PHIInst
-                        load_from_private_phi!(inst, ptr)
+                        load_from_private_phi!(inst, ptr, displacement)
                     end
                     new_val === nothing && continue
 
                     LLVM.replace_uses!(inst, new_val)
                     LLVM.erase!(inst)
+                    address !== ptr && isempty(address.uses) && LLVM.erase!(address)
                     # Sweep the dead pointer-phi/select chain.  Without this the
                     # SPIR-V emitter still produces `OpPhi`/`OpSelect` over them
                     # (now unconstrained by any consuming load), and a chain
@@ -5264,7 +5274,7 @@ function lower_phi_select_function_ptrs!(mod::LLVM.Module)
 end
 
 """Select the contents of entry-block allocas at the load, after intervening writes."""
-function load_from_private_phi!(load::LLVM.LoadInst, ptr::LLVM.PHIInst)
+function load_from_private_phi!(load::LLVM.LoadInst, ptr::LLVM.PHIInst, displacement::Int)
     entry = first(ptr.parent.parent.blocks)
     incoming = collect(ptr.incoming)
     all(incoming) do (value, _)
@@ -5278,10 +5288,10 @@ function load_from_private_phi!(load::LLVM.LoadInst, ptr::LLVM.PHIInst)
         append!(selector.incoming, [(LLVM.ConstantInt(selector_type, i), block)
                                      for (i, (_, block)) in enumerate(incoming)])
         LLVM.position!(builder, insertion_point(load))
-        value = load_function_leaf!(builder, first(incoming)[1], ty)
+        value = load_function_leaf!(builder, first(incoming)[1], ty, displacement)
         for (i, (source, _)) in enumerate(incoming)
             i == 1 && continue
-            current = load_function_leaf!(builder, source, ty)
+            current = load_function_leaf!(builder, source, ty, displacement)
             selected = LLVM.icmp!(builder, LLVM.API.LLVMIntEQ, selector, LLVM.ConstantInt(selector_type, i))
             value = LLVM.select!(builder, selected, current, value, "private_value")
         end
@@ -5298,16 +5308,16 @@ function function_ptr_select_tree(ptr::LLVM.Value, visited::Set{LLVM.Value})
 end
 
 function build_function_ptr_select_mirror!(builder::LLVM.IRBuilder, ptr::LLVM.Value,
-                                          access_ty::LLVM.LLVMType,
+                                          access_ty::LLVM.LLVMType, displacement::Int,
                                           cache::Dict{LLVM.Value,LLVM.Value})
     haskey(cache, ptr) && return cache[ptr]
     value = if ptr isa LLVM.SelectInst
         cond, left, right = ptr.operands
-        a = build_function_ptr_select_mirror!(builder, left, access_ty, cache)
-        b = build_function_ptr_select_mirror!(builder, right, access_ty, cache)
+        a = build_function_ptr_select_mirror!(builder, left, access_ty, displacement, cache)
+        b = build_function_ptr_select_mirror!(builder, right, access_ty, displacement, cache)
         LLVM.select!(builder, cond, a, b, "vmirror_sel")
     else
-        load_function_leaf!(builder, ptr, access_ty)
+        load_function_leaf!(builder, ptr, access_ty, displacement)
     end
     cache[ptr] = value
     return value
@@ -5393,7 +5403,7 @@ Recursively verify that every leaf of a phi/select pointer chain is an
 addrspace-0 alloca whose allocated type equals `access_ty`.  Cycles are
 tolerated (SSA forbids them in practice but the trace is defensive).
 """
-function validate_function_alloca_chain(val::LLVM.Value, access_ty::LLVM.LLVMType,
+function validate_function_alloca_chain(val::LLVM.Value, access_ty::LLVM.LLVMType, displacement::Int,
                                           visited::Set{LLVM.Value})
     val in visited && return true
     push!(visited, val)
@@ -5406,24 +5416,24 @@ function validate_function_alloca_chain(val::LLVM.Value, access_ty::LLVM.LLVMTyp
         ptr_ty.addrspace == 0 || return false
         # We trust the type-pun semantics that the original `load access_ty,
         # ptr %phi/select` already implied: each leaf alloca holds bytes
-        # compatible with `access_ty` at offset 0.  Verify only that the
+        # compatible with `access_ty` at the requested offset. Verify that the
         # alloca is large enough to hold the access — otherwise the original
         # load was out-of-bounds and the IR was already broken.
         dl = val.parent.parent.parent.datalayout
         allocated_ty = LLVM.LLVMType(LLVM.API.LLVMGetAllocatedType(val))
-        Int(LLVM.API.LLVMABISizeOfType(dl, allocated_ty)) >=
-            Int(LLVM.API.LLVMABISizeOfType(dl, access_ty)) || return false
-        return true
+        room = Int(LLVM.API.LLVMABISizeOfType(dl, allocated_ty)) -
+               Int(LLVM.API.LLVMABISizeOfType(dl, access_ty))
+        return 0 <= displacement <= room
     elseif val isa LLVM.PHIInst
         for (v, _) in val.incoming
             v isa Union{LLVM.UndefValue, LLVM.PoisonValue} && continue
-            validate_function_alloca_chain(v, access_ty, visited) || return false
+            validate_function_alloca_chain(v, access_ty, displacement, visited) || return false
         end
         return true
     elseif val isa LLVM.SelectInst
         ops = val.operands
-        validate_function_alloca_chain(ops[2], access_ty, visited) || return false
-        validate_function_alloca_chain(ops[3], access_ty, visited) || return false
+        validate_function_alloca_chain(ops[2], access_ty, displacement, visited) || return false
+        validate_function_alloca_chain(ops[3], access_ty, displacement, visited) || return false
         return true
     elseif val isa LLVM.GetElementPtrInst
         # An element of an alloca, read where it is: see `alloca_gep_bounds`.
@@ -5474,10 +5484,11 @@ Rebuild `gep` with its complete byte offset clamped to the allocation. Clamping
 individual indices can change valid addresses or leave a multi-index access
 past the end; the access width and every index contribute to the bound.
 """
-function clamped_alloca_gep!(builder::LLVM.IRBuilder, gep::LLVM.GetElementPtrInst, access_ty::LLVM.LLVMType)
+function clamped_alloca_gep!(builder::LLVM.IRBuilder, gep::LLVM.GetElementPtrInst,
+                             access_ty::LLVM.LLVMType, displacement::Int)
     bounds = alloca_gep_bounds(gep, access_ty)
     i64 = LLVM.Int64Type()
-    offset = LLVM.ConstantInt(i64, bounds.offset)
+    offset = LLVM.ConstantInt(i64, bounds.offset + displacement)
     for (index, stride) in bounds.dynamic
         width = LLVM.API.LLVMGetIntTypeWidth(index.value_type)
         wide = width == 64 ? index : width < 64 ? LLVM.sext!(builder, index, i64) : LLVM.trunc!(builder, index, i64)
@@ -5497,7 +5508,7 @@ the consuming `load`, or `nothing` on failure.  `cache` is keyed on the
 original pointer instruction so cycles + shared subexpressions don't
 duplicate the work.
 """
-function build_function_ptr_value_mirror!(val::LLVM.Value, access_ty::LLVM.LLVMType,
+function build_function_ptr_value_mirror!(val::LLVM.Value, access_ty::LLVM.LLVMType, displacement::Int,
                                             cache::Dict{LLVM.Value, LLVM.Value})
     haskey(cache, val) && return cache[val]
 
@@ -5531,11 +5542,11 @@ function build_function_ptr_value_mirror!(val::LLVM.Value, access_ty::LLVM.LLVMT
                 term === nothing && return nothing
                 loaded = LLVM.@dispose builder=LLVM.IRBuilder() begin
                     LLVM.position!(builder, insertion_point(term))
-                    load_function_leaf!(builder, incoming_val, access_ty)
+                    load_function_leaf!(builder, incoming_val, access_ty, displacement)
                 end
                 push!(new_phi.incoming, (loaded, pred_bb))
             else
-                sub = build_function_ptr_value_mirror!(incoming_val, access_ty, cache)
+                sub = build_function_ptr_value_mirror!(incoming_val, access_ty, displacement, cache)
                 sub === nothing && return nothing
                 push!(new_phi.incoming, (sub, pred_bb))
             end
@@ -5554,10 +5565,10 @@ function build_function_ptr_value_mirror!(val::LLVM.Value, access_ty::LLVM.LLVMT
             if op isa Union{LLVM.AllocaInst, LLVM.GetElementPtrInst}
                 return LLVM.@dispose builder=LLVM.IRBuilder() begin
                     LLVM.position!(builder, insertion_point(val))
-                    load_function_leaf!(builder, op, access_ty)
+                    load_function_leaf!(builder, op, access_ty, displacement)
                 end
             else
-                return build_function_ptr_value_mirror!(op, access_ty, cache)
+                return build_function_ptr_value_mirror!(op, access_ty, displacement, cache)
             end
         end
         tval = operand_value(true_op)
@@ -5576,8 +5587,16 @@ function build_function_ptr_value_mirror!(val::LLVM.Value, access_ty::LLVM.LLVMT
 end
 
 """The load of `access_ty` at a leaf of a phi/select chain: at an alloca, or at an element of one with its indices clamped (`alloca_gep_bounds`)."""
-function load_function_leaf!(builder::LLVM.IRBuilder, leaf::Union{LLVM.AllocaInst, LLVM.GetElementPtrInst}, access_ty::LLVM.LLVMType)
-    ptr = leaf isa LLVM.GetElementPtrInst ? clamped_alloca_gep!(builder, leaf, access_ty) : leaf
+function load_function_leaf!(builder::LLVM.IRBuilder, leaf::Union{LLVM.AllocaInst, LLVM.GetElementPtrInst},
+                             access_ty::LLVM.LLVMType, displacement::Int)
+    ptr = if leaf isa LLVM.GetElementPtrInst
+        clamped_alloca_gep!(builder, leaf, access_ty, displacement)
+    elseif !iszero(displacement)
+        offset = LLVM.ConstantInt(LLVM.Int64Type(), displacement)
+        LLVM.inbounds_gep!(builder, LLVM.Int8Type(), leaf, LLVM.Value[offset])
+    else
+        leaf
+    end
     loaded = LLVM.load!(builder, access_ty, ptr, "vmirror_leaf_load")
     # A type-punned access need not have ABI alignment, and a speculative
     # address clamped at the end of an allocation can be less aligned still.

@@ -1262,7 +1262,11 @@ function emit_instruction!(state::SPIRVEmitterState, @nospecialize(inst::LLVM.In
     elseif inst isa LLVM.IntToPtrInst
         emit_inttoptr!(state, inst)
     elseif inst isa LLVM.AddrSpaceCastInst
-        emit_conversion!(state, inst, Op.OpBitcast)
+        if is_constant_global_ptr(inst)
+            state.value_map[inst] = emit_constant_global_cast!(state, inst)
+        else
+            emit_conversion!(state, inst, Op.OpBitcast)
+        end
     # Control flow
     elseif inst isa LLVM.SelectInst
         emit_select!(state, inst)
@@ -3287,11 +3291,9 @@ function get_pointer_storage_class(ptr::LLVM.Value)
         return SC.Function
     end
     as = ty.addrspace
-    if as == 1
-        # Addrspace 1: Julia constant globals (Private) or PSB pointers
-        if is_constant_global_ptr(ptr)
-            return SC.Private
-        end
+    if as in (0, 1) && is_constant_global_ptr(ptr)
+        return SC.Private
+    elseif as == 1
         return SC.PhysicalStorageBuffer
     elseif as == 2
         return SC.PushConstant
@@ -3318,29 +3320,31 @@ function is_psb_pointer(ptr::LLVM.Value)
     # Addrspace 1: PSB unless it's a constant global (Julia _j_const lookup tables → Private SC)
     as == 1 && return !is_constant_global_ptr(ptr)
     # Addrspace 0: PSB unless it's an alloca (which is genuinely Function storage)
-    as == 0 && !(ptr isa LLVM.AllocaInst) && return !traces_to_alloca(ptr)
+    as == 0 && !(ptr isa LLVM.AllocaInst) && return !is_constant_global_ptr(ptr) && !traces_to_alloca(ptr)
     return false
 end
 
 """
-Check if an addrspace(1) pointer traces back to a constant global variable
-(Julia's _j_const_N lookup tables). These map to Private SC, not PSB.
+Check if a pointer traces back to an addrspace(1) global.
+Julia can cast a lookup table to the generic address space without changing its storage.
 """
 function is_constant_global_ptr(ptr::LLVM.Value)
-    ptr isa LLVM.GlobalVariable && return true
-    if ptr isa LLVM.GetElementPtrInst
-        base = ptr.operands[1]
-        return is_constant_global_ptr(base)
-    end
-    if ptr isa LLVM.ConstantExpr
-        # ConstantExpr GEP on a global
-        opcode = LLVM.API.LLVMGetConstOpcode(ptr)
-        if opcode == LLVM.API.LLVMGetElementPtr
-            base = ptr.operands[1]
-            return is_constant_global_ptr(base)
-        end
+    ptr isa LLVM.GlobalVariable && return ptr.value_type.addrspace == 1
+    if ptr isa Union{LLVM.GetElementPtrInst,LLVM.AddrSpaceCastInst,LLVM.BitCastInst} ||
+       (ptr isa LLVM.ConstantExpr && ptr.opcode in
+        (LLVM.API.LLVMGetElementPtr, LLVM.API.LLVMAddrSpaceCast, LLVM.API.LLVMBitCast))
+        return is_constant_global_ptr(first(ptr.operands))
     end
     return false
+end
+
+"Keep a constant table's existing SPIR-V pointer and pointee type through an LLVM cast."
+function emit_constant_global_cast!(state::SPIRVEmitterState, cast::LLVM.Value)
+    source = only(cast.operands)
+    id = get_value_id!(state, source)
+    ptm = state.type_ctx.ptm
+    set_pointee_type!(ptm, cast, get_pointee_type(ptm, source); priority=5)
+    return id
 end
 
 """Get alignment for a type (for PhysicalStorageBuffer Aligned operand).
@@ -9913,9 +9917,8 @@ function emit_constant_expr!(state::SPIRVEmitterState, val::LLVM.ConstantExpr)
         set_pointee_type!(state.type_ctx.ptm, val, result_pointee; priority=4)
         return result_id
     elseif op == LLVM.API.LLVMBitCast || op == LLVM.API.LLVMAddrSpaceCast
-        # Constant bitcast / addrspacecast — pass through
-        ops = val.operands
-        return get_value_id!(state, ops[1])
+        is_constant_global_ptr(val) && return emit_constant_global_cast!(state, val)
+        return get_value_id!(state, only(val.operands))
     elseif op == LLVM.API.LLVMIntToPtr
         # inttoptr(small_constant) — Julia runtime error paths (GC tag slots).
         # These stores should have been removed by remove_julia_runtime_artifacts!

@@ -43,9 +43,9 @@ disjointor(v::LLVM.Value) = v isa LLVM.OrInst && LLVM.API.LLVMGetIsDisjoint(v) !
     divisible(v, n) -> Bool
 
 Whether the integer `v` is provably a multiple of `n`: a constant multiple, a product
-or a shift with a factor that is, a sum, difference or disjoint `or` of two that are,
-or an extension of one that is. For a power of two, an `and` preserves trailing zero
-bits already known in either operand. `false` when it cannot tell.
+or a shift with a factor that is, a sum, difference, disjoint `or` or select of two
+that are, or an extension of one that is. For a power of two, an `and` preserves
+trailing zero bits already known in either operand. `false` when it cannot tell.
 """
 function divisible(v::LLVM.Value, n::Integer)
     n == 1 && return true
@@ -61,6 +61,9 @@ function divisible(v::LLVM.Value, n::Integer)
         return divisible(a, n) || divisible(b, n)
     elseif v isa LLVM.AddInst || v isa LLVM.SubInst || disjointor(v)
         a, b = LLVM.operands(v)
+        return divisible(a, n) && divisible(b, n)
+    elseif v isa LLVM.SelectInst
+        _, a, b = LLVM.operands(v)
         return divisible(a, n) && divisible(b, n)
     elseif v isa LLVM.ZExtInst || v isa LLVM.SExtInst
         return divisible(LLVM.operands(v)[1], n)
