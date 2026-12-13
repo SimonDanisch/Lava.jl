@@ -23,7 +23,7 @@ Vulkan = "9f14b124-c50e-4008-a7d4-969b3a6cd68a"
 
 [sources]
 # The device vocabulary Lava lowers, in the Mantle repository.
-Shaders = {url = "https://github.com/SimonDanisch/Mantle.jl", rev = "sd/blas", subdir = "Shaders"}
+Shaders = {url = "https://github.com/SimonDanisch/Mantle.jl", rev = "main", subdir = "Shaders"}
 
 [compat]
 # Lava extends GPUCompiler internals (`finish_ir!`, `validate_ir`, the method table
