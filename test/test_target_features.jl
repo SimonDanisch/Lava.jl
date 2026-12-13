@@ -8,9 +8,8 @@ record answers for the bound device rather than the one being
 compiled for. It is part of `LavaCompilerParams` now: a compile job carries it,
 so it is part of what the compile cache keys on, and there is no global to swap.
 
-The all-`false` default is load-bearing in its own right: it is what lets an
-emitter test compile without a device, and it is the module that is valid
-everywhere.
+Offline compilation preserves native float atomics unless the test supplies a
+device feature record that disables them.
 """
 
 using Test, Lava

@@ -269,6 +269,10 @@ function native!(mod::LLVM.Module)
 end
 
 function GPUCompiler.finish_ir!(job::LavaCompilerJob, mod::LLVM.Module, entry::LLVM.Function)
+    features = job.config.params.features
+    if !features.buffer_float32_atomic_add || !features.shared_float32_atomic_add
+        lower_float32_atomic_adds!(mod, features)
+    end
     # SPIR-V cannot abort a compute kernel: `trap` goes, `unreachable` becomes `ret`
     GPUCompiler.lower_unreachable_control_flow!(job, mod)
     # LLVM's minimum/maximum order signed zeros and propagate NaNs
@@ -282,6 +286,23 @@ function GPUCompiler.finish_ir!(job::LavaCompilerJob, mod::LLVM.Module, entry::L
     push!(get!(mod.metadata, "opencl.spirv.version").operands,
           LLVM.MDNode([LLVM.ConstantInt(Int32(1)), LLVM.ConstantInt(Int32(5))]))
     return entry
+end
+
+function lower_float32_atomic_adds!(mod::LLVM.Module, features::TargetFeatures)
+    # Expanding an atomic splits its basic block. Keep the original instructions
+    # to visit and preserve each operation's ordering, scope and old-value result.
+    for fn in mod.functions, bb in collect(fn.blocks), inst in collect(bb.instructions)
+        inst isa LLVM.AtomicRMWInst && inst.value_type isa LLVM.FloatType || continue
+        op = LLVM.API.LLVMGetAtomicRMWBinOp(inst)
+        op in (LLVM.API.LLVMAtomicRMWBinOpFAdd, LLVM.API.LLVMAtomicRMWBinOpFSub) || continue
+        if inst.operands[1].value_type.addrspace == 3
+            features.shared_float32_atomic_add ||
+                error("Float32 atomic add in workgroup memory requires shaderSharedFloat32AtomicAdd")
+        elseif !features.buffer_float32_atomic_add
+            LLVM.expand_to_cmpxchg!(inst)
+        end
+    end
+    return nothing
 end
 
 # Relocatable code, so compiled SPIR-V can go into a package image with its

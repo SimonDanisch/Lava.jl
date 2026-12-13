@@ -19,7 +19,8 @@
 # Vulkan extensions that gate SPIR-V emission, so they are Lava's.
 
 """
-    TargetFeatures(; ray_query = false, webgpu = false)
+    TargetFeatures(; ray_query = false, webgpu = false,
+                     buffer_float32_atomic_add = true, shared_float32_atomic_add = true)
 
 What the emitter may declare for the target device.
 
@@ -29,20 +30,28 @@ What the emitter may declare for the target device.
                 addressing, no device addresses; memory is the heap binding
                 (`HeapPtr`) and the arguments come from a read-only binding
                 (`wrap_entry_for_webgpu!`).
+    buffer_float32_atomic_add, shared_float32_atomic_add
+                Whether the Vulkan device supports native Float32 atomic add in
+                storage buffers and workgroup memory, respectively. Storage
+                buffers can use integer compare-and-swap when native add is
+                unavailable. Workgroup memory requires the native feature.
 
-Defaults to `false`: an emitter test with no device running gets the
-conservative module, which is the one that is valid everywhere. A compile for a
-device passes the device's record through `lava_compiler_config(; features)` or
-the `features` keyword of `lava_compile_gpu`; the Vulkan runtime keeps it on the
-context as `ctx.features`.
+A compile for a device passes the device's record through
+`lava_compiler_config(; features)` or the `features` keyword of
+`lava_compile_gpu`; the Vulkan runtime keeps it on the context as
+`ctx.features`. Offline compilation defaults to native float atomics.
 """
 Base.@kwdef struct TargetFeatures
     ray_query::Bool = false
     webgpu::Bool = false
+    buffer_float32_atomic_add::Bool = true
+    shared_float32_atomic_add::Bool = true
 end
 
 # Content-hashed, so a frozen key that mixes it in is the same across sessions.
-Base.hash(f::TargetFeatures, h::UInt) = hash(f.webgpu, hash(f.ray_query, hash(:TargetFeatures, h)))
+Base.hash(f::TargetFeatures, h::UInt) = hash(
+    (f.ray_query, f.webgpu, f.buffer_float32_atomic_add, f.shared_float32_atomic_add),
+    hash(:TargetFeatures, h))
 
 """Set the addressing model and pointer capabilities shared by compute and graphics shaders."""
 function setup_shader_module!(mod::SPIRVModule, features::TargetFeatures)

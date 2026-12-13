@@ -90,6 +90,13 @@ function local_default(a)
     nothing
 end
 
+function local_float_add(a)
+    h = Lava.KI.localmemory(Float32, Val((4,)))
+    Lava.Atomix.@atomic :monotonic h[2] += 1f0
+    @inbounds a[1] = h[2]
+    nothing
+end
+
 function float_min(p::Ptr{Float32}, x::Float32)
     UA.modify!(p,min,x,UA.acq_rel,UA.device)
     nothing
@@ -213,6 +220,13 @@ end
         r=Lava.lava_compile_gpu(array_add,Tuple{Lava.LavaDeviceArray{Float64,1}})
         @test !isempty(first(instructions(r.spirv_bytes,Lava.Op.OpAtomicCompareExchange)))
         @test isempty(first(instructions(r.spirv_bytes,Lava.Op.OpAtomicFAddEXT)))
+        r = Lava.lava_compile_gpu(array_add, Tuple{Lava.LavaDeviceArray{Float32,1}};
+                                features = Lava.TargetFeatures(; buffer_float32_atomic_add = false))
+        @test semantics(r.spirv_bytes, Lava.Op.OpAtomicCompareExchange) == [(1, 0)]
+        @test isempty(first(instructions(r.spirv_bytes, Lava.Op.OpAtomicFAddEXT)))
+        @test_throws "requires shaderSharedFloat32AtomicAdd" Lava.lava_compile_gpu(
+            local_float_add, Tuple{Lava.LavaDeviceArray{Float32,1}};
+            features = Lava.TargetFeatures(; shared_float32_atomic_add = false))
         r=Lava.lava_compile_gpu(array_release,Tuple{Lava.LavaDeviceArray{Int32,1}})
         @test semantics(r.spirv_bytes,Lava.Op.OpAtomicIAdd) == [(1,release)]
         r=Lava.lava_compile_gpu(array_default,Tuple{Lava.LavaDeviceArray{Int32,1}})
