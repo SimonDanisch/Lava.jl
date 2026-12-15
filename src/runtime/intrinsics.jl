@@ -126,13 +126,16 @@ end
 # ── Workgroup Barrier ──
 
 @inline function lava_workgroup_barrier()
+    # Keep one barrier at the reconvergence point. Duplicating the call into
+    # each side of a lane-dependent branch makes it invalid in WGSL.
     Base.llvmcall(("""
         declare void @llvm.spv.group.memory.barrier.with.group.sync() #0
-        define void @entry() #0 {
-            call void @llvm.spv.group.memory.barrier.with.group.sync()
+        define void @entry() #1 {
+            call void @llvm.spv.group.memory.barrier.with.group.sync() #0
             ret void
         }
-        attributes #0 = { convergent nounwind }
+        attributes #0 = { convergent noduplicate nounwind }
+        attributes #1 = { convergent nounwind }
     """, "entry"), Cvoid, Tuple{})
 end
 
