@@ -188,7 +188,7 @@ end
 # Julia source that generates the same LLVM.
 
 """Bump to drop every stage kept under an earlier layout of what is stored."""
-const PERSISTED_SCHEMA = 1
+const PERSISTED_SCHEMA = 2
 
 """
     canonical_ir(mod) -> Vector{UInt8}
