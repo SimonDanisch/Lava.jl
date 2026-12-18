@@ -3,6 +3,7 @@
 using Lava, Mantle, Test
 include(joinpath(@__DIR__, "..", "fixtures", "memory_kernels.jl"))
 include(joinpath(@__DIR__, "..", "fixtures", "workgroup_row_steps.jl"))
+include(joinpath(@__DIR__, "..", "fixtures", "workgroup_whole_array_steps.jl"))
 
 # Tell Mantle's access analysis what the LLVM memory intrinsics do to these arguments.
 Mantle.argument_usage(::Type{typeof(memory_copy_bytes!)}, ::Type{<:Tuple{Any,Any,Int32,Int32,Val}}) =
@@ -111,6 +112,16 @@ Mantle.argument_usage(::Type{typeof(memory_fill_fixed!)}, ::Type{<:Tuple{Any,Int
             KI.@launch device numgroups=1 workgroupsize=64 workgroup_staging_rows!(out, Int32(3), Val(LD))
             KI.synchronize(device)
             @test Array(out) == [row_steps_expected(LD, 2000); row_steps_expected(LD, 2500)]
+        end
+    end
+
+    # The stores `test/spirv/test_workgroup_pointer_steps.jl` checks the instructions of.
+    @testset "Workgroup stores one whole array step off" begin
+        for shift in (1, 5, 64)
+            out = Mantle.devicearray(device, fill(Int32(-7), 64))
+            KI.@launch device numgroups=1 workgroupsize=64 workgroup_tail_writes!(out, Int32(shift))
+            KI.synchronize(device)
+            @test Array(out) == tail_writes_expected(shift)
         end
     end
 end

@@ -85,3 +85,56 @@ entry:
         @test count(r"OpAccessChain %_ptr_Workgroup_uint %\w+ %\w+ %uint_1\b", d) == 2
     end
 end
+
+# `tile[K - s + t]` on a workgroup array of `K` elements: LLVM moves the constant out of
+# the index into one step over the whole array, `gep [K x T], @tile, 1, %j`. The array
+# variable is one array, so this is its element `K + j`; the same for a Function alloca
+# and for the outer index of a nested array.
+const IR_WHOLE_ARRAY_STEPS = """
+target datalayout = "e-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-G1-n8:16:32:64"
+target triple = "spirv64-unknown-unknown-unknown"
+
+@cand = internal addrspace(3) global [300 x i32] undef, align 4
+@grid = internal addrspace(3) global [4 x [8 x i32]] undef, align 4
+@__spirv_BuiltInLocalInvocationId = external addrspace(7) global <3 x i32>
+
+define void @main() {
+entry:
+  %local = alloca [8 x i32], align 4
+  %id = load <3 x i32>, ptr addrspace(7) @__spirv_BuiltInLocalInvocationId, align 16
+  %x = extractelement <3 x i32> %id, i64 0
+  %i = zext i32 %x to i64
+  %j = sub i64 %i, 299
+  %tail = getelementptr [300 x i32], ptr addrspace(3) @cand, i64 1, i64 %j
+  store i32 %x, ptr addrspace(3) %tail, align 4
+  %r = and i64 %i, 3
+  %c = and i64 %i, 7
+  %cell = getelementptr [4 x [8 x i32]], ptr addrspace(3) @grid, i64 -1, i64 %r, i64 %c
+  store i32 %x, ptr addrspace(3) %cell, align 4
+  %k = sub i64 %c, 8
+  %slot = getelementptr [8 x i32], ptr %local, i64 1, i64 %k
+  store i32 %x, ptr %slot, align 4
+  %read = getelementptr [8 x i32], ptr %local, i64 0, i64 %c
+  %v = load i32, ptr %read, align 4
+  store i32 %v, ptr addrspace(3) @cand, align 4
+  ret void
+}
+"""
+
+@testset "Whole-array steps off array variables" begin
+    LLVM.Context() do _
+        mod = parse(LLVM.Module, IR_WHOLE_ARRAY_STEPS)
+        bytes, _ = Lava.emit_spirv_from_llvm(mod, "main", (64, 1, 1))
+        @test Lava.validate_spirv(bytes) === nothing
+        d = Lava.disassemble_spirv(bytes)
+        @test !occursin("OpPtrAccessChain", d)
+        # `1 * 300 + j`, `-1 * 4 + r` (then `c`) and `1 * 8 + k`, each one index.
+        @test occursin(r"OpIMul %uint %uint_1 %uint_300", d)
+        @test occursin(r"OpIMul %uint %uint_4294967295 %uint_4", d)
+        @test occursin(r"OpIMul %uint %uint_1 %uint_8", d)
+    end
+    include(joinpath(@__DIR__, "..", "fixtures", "workgroup_whole_array_steps.jl"))
+    d, bytes = compile_and_disasm(workgroup_tail_writes!, Tuple{Lava.LavaDeviceArray{Int32,1},Int32}; workgroup_size=(64, 1, 1))
+    @test Lava.validate_spirv(bytes) === nothing
+    @test isempty(workgroup_pointer_steps(d))
+end

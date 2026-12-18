@@ -4197,6 +4197,37 @@ function emit_gep!(state::SPIRVEmitterState, inst::LLVM.GetElementPtrInst)
         return
     end
 
+    # `gep [N x T], @a, s, i, ...` on a whole array variable `@a`: LLVM moves a constant
+    # out of the index into whole-array steps (`cand[K - t + ge]` with `K == N` becomes
+    # `s = 1`, `i = ge - t - 1`). `@a` is one array, so this is its element `s * N + i`.
+    if n_indices > 1 && (sc == SC.Function || sc == SC.Private || sc == SC.Workgroup) &&
+       source_ty isa LLVM.ArrayType && !is_zero_index(ops[2]) &&
+       (base_ptr isa LLVM.GlobalVariable || base_ptr isa LLVM.AllocaInst) &&
+       get_pointee_type(state.type_ctx.ptm, base_ptr) == source_ty
+        u32_ty = map_type!(state.type_ctx, LLVM.IntType(32))
+        steps = fresh_id!(state.mod)
+        encode_instruction!(state.mod.functions, Op.OpIMul, u32_ty, steps, ensure_index_i32!(state, ops[2]),
+                            emit_constant_u32!(state.mod, UInt32(source_ty.length)))
+        first = fresh_id!(state.mod)
+        encode_instruction!(state.mod.functions, Op.OpIAdd, u32_ty, first, steps, ensure_index_i32!(state, ops[3]))
+        indices = UInt32[first]
+        for i in 4:length(ops)
+            push!(indices, ensure_index_i32!(state, ops[i]))
+        end
+        result_id = fresh_id!(state.mod)
+        encode_instruction!(state.mod.functions, Op.OpAccessChain, result_ptr_ty, result_id, base_id, indices...)
+        state.value_map[inst] = result_id
+        set_pointee_type!(state.type_ctx.ptm, inst, result_pointee; priority=3)
+        if result_pointee isa LLVM.PointerType
+            state.spirv_ptr_element_type[inst] = result_pointee_spirv
+        end
+        arr_ty = gep_last_indexed_array(source_ty, ops)
+        if arr_ty !== nothing
+            state.array_element_origin[inst] = (base_id, indices[1:end-1], indices[end], arr_ty)
+        end
+        return
+    end
+
     if n_indices == 1
         # Single index: getelementptr T, ptr %base, i64 %idx → base + idx * sizeof(T)
         #
