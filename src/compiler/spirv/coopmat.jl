@@ -83,6 +83,32 @@ function coopmat_component_bytes(dtype::AbstractString)
     error("unsupported cooperative-matrix component type: $dtype")
 end
 
+"""Size in bytes of the pointee a load or store `op` counts its stride in: the component,
+a `W`-wide vector of them (`loadw<W>`), or a uvec4 (`loadwu4`). See `emit_coopmat_call!`."""
+function coopmat_pointee_bytes(op::AbstractString, dtype::AbstractString)
+    op in ("load", "loadw", "store", "storew") && return coopmat_component_bytes(dtype)
+    op in ("loadwu4", "storewu4") && return 16
+    return parse(Int, op[(startswith(op, "load") ? 6 : 7):end]) * coopmat_component_bytes(dtype)
+end
+
+"""
+    check_coopmat_stride(stride, op, dtype, M, N, rowmajor)
+
+Refuse a constant stride VUID-RuntimeSpirv-OpCooperativeMatrixLoadKHR-08986 forbids: in bytes
+it is a multiple of the lesser of 16 and the size of a row (`rowmajor`) or column. Drivers
+differ outside it: NVIDIA stored a row-major 16x16 fp32 accumulator at a 33-float stride
+wrong, AMD right. A stride only known at run time is the caller's to keep aligned.
+"""
+check_coopmat_stride(::LLVM.Value, op, dtype, M, N, rowmajor) = nothing
+function check_coopmat_stride(stride::LLVM.ConstantInt, op, dtype, M, N, rowmajor)
+    bytes = convert(Int, stride) * coopmat_pointee_bytes(op, dtype)
+    line = (rowmajor ? N : M) * coopmat_component_bytes(dtype)
+    bytes % min(16, line) == 0 && return nothing
+    error("cooperative-matrix $op of a $(M)x$N $dtype $(rowmajor ? "row" : "column")-major matrix " *
+          "at a stride of $bytes bytes: the stride has to be a multiple of $(min(16, line)) bytes " *
+          "(VUID-RuntimeSpirv-OpCooperativeMatrixLoadKHR-08986), or drivers disagree on the result")
+end
+
 """
 Component type id for the dtype suffix used in the intrinsic name.
 
@@ -713,6 +739,7 @@ function emit_coopmat_call!(state::SPIRVEmitterState, inst::LLVM.CallInst,
         ptr_id, stride_arg = op != "load" ?
             (coopmat_workgroup_pointer!(state, args[1], args[2], pointee), args[3]) :
             (coopmat_base_pointer!(state, args[1], comp_ty), args[2])
+        check_coopmat_stride(stride_arg, op, dtype, M, N, rowmajor)
         stride_id = get_value_id!(state, stride_arg)
         layout_id = emit_constant_u32!(mod, layout)
         id = fresh_id!(mod)
@@ -739,6 +766,7 @@ function emit_coopmat_call!(state::SPIRVEmitterState, inst::LLVM.CallInst,
         ptr_id, stride_arg, obj_arg = op != "store" ?
             (coopmat_workgroup_pointer!(state, args[1], args[2], pointee), args[3], args[4]) :
             (coopmat_base_pointer!(state, args[1], comp_ty), args[2], args[3])
+        check_coopmat_stride(stride_arg, op, dtype, M, N, rowmajor)
         stride_id = get_value_id!(state, stride_arg)
         obj_id = get_value_id!(state, obj_arg)
         layout_id = emit_constant_u32!(mod, layout)
