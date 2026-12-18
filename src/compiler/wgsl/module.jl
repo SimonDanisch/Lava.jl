@@ -111,6 +111,8 @@ function declare_globals!(p::WGSLPrinter; flip_y::Bool, matrix_subgroups::Bool =
             elseif model == ExecModel.Vertex && bi[1] == BuiltIn.Position
                 flip_y && (p.flip_position = id)
                 "@builtin(position)"
+            elseif model == ExecModel.Fragment && bi[1] == BuiltIn.FragDepth
+                "@builtin(frag_depth)"
             else
                 refuse("output builtin $(bi[1]) for execution model $model")
             end
