@@ -1,7 +1,7 @@
 name = "Lava"
 uuid = "3a680b1f-cb25-4bee-9cf7-bc880b76dc8c"
 authors = ["Simon Danisch and contributors"]
-version = "0.1.3"
+version = "0.1.4"
 
 [deps]
 Adapt = "79e6a3ab-5dfb-504d-930d-738a2a938a0e"
@@ -20,10 +20,6 @@ StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
 UnsafeAtomics = "013be700-e6cd-48c3-b4a1-df204f14c38f"
 # Only `Vulkan.HAS_LOADER` is used: the compiler is built where a Vulkan loader exists.
 Vulkan = "9f14b124-c50e-4008-a7d4-969b3a6cd68a"
-
-[sources]
-# The device vocabulary Lava lowers, in the Mantle repository.
-Shaders = {url = "https://github.com/SimonDanisch/Mantle.jl", rev = "main", subdir = "Shaders"}
 
 [compat]
 # Lava extends GPUCompiler internals (`finish_ir!`, `validate_ir`, the method table
