@@ -73,6 +73,10 @@ reinterpret_pointer(::Type{T}, p::HeapPtr) where {T} = HeapPtr{T}(p.offset, p.he
     return p
 end
 
+# With the alignment a `Core.LLVMPtr` access takes. A heap access is by words and has none.
+@inline Base.unsafe_load(p::HeapPtr, i::Integer, ::Val) = unsafe_load(p, i)
+@inline Base.unsafe_store!(p::HeapPtr, v, i::Integer, ::Val) = unsafe_store!(p, v, i)
+
 # A value moves between the heap and registers primitive by primitive: a struct or
 # tuple is assembled from its fields, never reinterpreted, because `reinterpret`
 # between a struct and words asks Base for the struct's padding, which allocates
@@ -310,7 +314,10 @@ end
         old = reinterpret(T, native(h, w, reinterpret(UInt32, v)))
         return old => op(old, v)
     end
-    old = reinterpret(T, heapatomic_load(h, w))
+    # The value is read with an atomic `or` of zero, not a load: every access of the loop
+    # is then a read-modify-write, which is what makes the update unordered against the
+    # same update in another pass.
+    old = reinterpret(T, heapatomic_or(h, w, UInt32(0)))
     while true
         new = op(old, v)
         seen = heapatomic_cas(h, w, reinterpret(UInt32, old), reinterpret(UInt32, new))

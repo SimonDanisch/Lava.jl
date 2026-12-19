@@ -108,6 +108,8 @@ wgsl(p::WGSLPrinter, t::SpvStruct, id) = p.structs[id]
 wgsl(p::WGSLPrinter, t::SpvPointer, id) = refuse("a pointer is not a WGSL value")
 
 is64(p::WGSLPrinter, type::UInt32) = (t = spvtype(p, type); t isa SpvInt && t.width == 64)
+"""Whether `type` is f16 or a vector of it."""
+ishalf(p::WGSLPrinter, type::UInt32) = (t = spvtype(p, scalartype(p, type)); t isa SpvFloat && t.width == 16)
 isint32(p::WGSLPrinter, type::UInt32) = (t = spvtype(p, type); t isa SpvInt && t.width == 32)
 
 """The scalar type of a scalar or vector type."""
@@ -507,8 +509,10 @@ function binary!(p::WGSLPrinter, inst::SpvInst)
     end
     sym = WGSL_BINARY[op]
     if op in (181, 183, 185, 187, 189, 191)           # unordered: true when either is NaN
-        neg = Dict(181 => "!=", 183 => "!=", 185 => ">=", 187 => "<=", 189 => ">", 191 => "<")[op]
-        expr = op == 181 ? "!(($a < $b) || ($a > $b))" : op == 183 ? "($a != $b)" : "!($a $neg $b)"
+        # The negation of the ordered comparison. Not `a != b` for 183: Chromium compiles
+        # WGSL's `!=` to the ordered one, false for a NaN.
+        neg = Dict(183 => "==", 185 => ">=", 187 => "<=", 189 => ">", 191 => "<")
+        expr = op == 181 ? "!(($a < $b) || ($a > $b))" : "!($a $(neg[op]) $b)"
         return assign!(p, id, expr)
     elseif op == 182                                   # FOrdNotEqual
         return assign!(p, id, "(($a < $b) || ($a > $b))")
@@ -542,11 +546,16 @@ function conversion!(p::WGSLPrinter, inst::SpvInst)
         (wgsl(p, type) == wgsl(p, from)) && return assign!(p, id, a)
         to64 || from64 && refuse("bitcast between 64-bit and $(wgsl(p, type))")
         # A 16-bit integer is a masked u32, and WGSL bitcasts f16 only as half of a
-        # vec2<f16>: the other half is the integer's zero upper bits.
+        # vec2<f16>: the other half is the integer's zero upper bits. A vector is cast
+        # lane by lane, as each of its integers is a u32 of its own.
         if narrow(p, from) == 16 || narrow(p, type) == 16
-            lanes(p, type) == 1 || refuse("bitcast between vectors of 16-bit integers and $(wgsl(p, type))")
-            narrow(p, from) == 16 && return assign!(p, id, "bitcast<vec2<f16>>($a).x")
-            return assign!(p, id, "bitcast<u32>(vec2<f16>($a, 0.0h))")
+            n = lanes(p, type)
+            n == lanes(p, from) && ishalf(p, narrow(p, from) == 16 ? type : from) ||
+                refuse("bitcast of 16-bit integers between $(wgsl(p, from)) and $(wgsl(p, type))")
+            lane = narrow(p, from) == 16 ? (x -> "bitcast<vec2<f16>>($x).x") :
+                                           (x -> "bitcast<u32>(vec2<f16>($x, 0.0h))")
+            n == 1 && return assign!(p, id, lane(a))
+            return assign!(p, id, "$(wgsl(p, type))($(join((lane("$a.$c") for c in "xyzw"[1:n]), ", ")))")
         end
         return assign!(p, id, "bitcast<$(wgsl(p, type))>($a)")
     elseif op == 113 || op == 114                      # OpUConvert, OpSConvert
@@ -592,6 +601,8 @@ end
 
 function extinst!(p::WGSLPrinter, inst::SpvInst)
     type, id, set, n = operand(inst, 1), operand(inst, 2), operand(inst, 3), operand(inst, 4)
+    # A consumer may drop a non-semantic instruction (a kernel's `@print`), and WGSL has no output for one.
+    startswith(p.m.extinst[set], "NonSemantic.") && return nothing
     p.m.extinst[set] == "GLSL.std.450" || refuse("extended instruction set $(p.m.extinst[set])")
     fn, issigned = get(WGSL_GLSL, n) do
         refuse("GLSL.std.450 instruction $n")
@@ -674,12 +685,30 @@ function subgroup!(p::WGSLPrinter, inst::SpvInst)
                  groupop == 2 ? "subgroupExclusive" : refuse("group operation $groupop")
         groupop != 0 && !(name in ("Add", "Mul")) && refuse("subgroup $(name) scan has no WGSL builtin")
         x = operand(inst, 5)
+        is64(p, p.m.typeof[x]) && return subgroup64!(p, id, prefix, name, value(p, x))
         a = issigned ? signed(p, p.m.typeof[x], value(p, x)) : value(p, x)
         expr = "$(prefix)$(name)($a)"
         assign!(p, id, issigned ? unsigned(p, type, expr) : expr)
     else
         refuse("subgroup opcode $op")
     end
+end
+
+"""
+A sub-group reduction or scan of 64-bit integers. WGSL holds one as `vec2<u32>` and its
+builtins work on each word alone, which is the bitwise operations only. A sum takes the
+low word in two halves, whose sums cannot overflow at any sub-group width, and joins the
+three sums with their carries.
+"""
+function subgroup64!(p::WGSLPrinter, id::UInt32, prefix::String, name::String, x::String)
+    name in ("And", "Or", "Xor") && return assign!(p, id, "$(prefix)$(name)($x)")
+    name == "Add" || refuse("subgroup $(name) of 64-bit integers has no WGSL builtin")
+    p.uses_i64 = true
+    line!(p, "let lava_low$id = $(prefix)Add($x.x & 0xffffu);")
+    line!(p, "let lava_mid$id = $(prefix)Add($x.x >> 16u);")
+    line!(p, "let lava_high$id = $(prefix)Add($x.y);")
+    return assign!(p, id, "i64_add(vec2<u32>(lava_low$id, lava_high$id), " *
+                          "vec2<u32>(lava_mid$id << 16u, lava_mid$id >> 16u))")
 end
 
 # ── Control flow ────────────────────────────────────────────────────────────

@@ -456,6 +456,18 @@ end
     """, "entry"), Int64, Tuple{Int64}, x)
 end
 
+# ── Float16 against a 64-bit integer ──
+#
+# Base compares them in Float64, which a WebGPU device does not have. Float32 gives the
+# same answers: it holds every finite Float16 and every integer up to 2^24 exactly, and a
+# larger integer rounds to a value beyond every finite Float16.
+for op in (:(==), :<, :<=), I in (Int64, UInt64)
+    @eval begin
+        @lava_device_override @inline Base.$op(x::Float16, y::$I) = $op(Float32(x), Float32(y))
+        @lava_device_override @inline Base.$op(x::$I, y::Float16) = $op(Float32(x), Float32(y))
+    end
+end
+
 # ── Literal powers ──
 
 for T in (Float32, Float64)

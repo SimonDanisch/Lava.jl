@@ -126,15 +126,15 @@ function absorbable(x::LLVM.CallInst)
         (startswith(n, "llvm.fabs.") && absorbable(LLVM.operands(x)[1]))
 end
 
-scalartype(t::LLVM.VectorType) = eltype(t)
+scalartype(t::LLVM.VectorType) = t.element_type
 scalartype(t::LLVM.LLVMType) = t
 
 "`s` in the shape of `like`: itself for a scalar, a vector of as many lanes."
 shaped(s::LLVM.LLVMType, ::LLVM.LLVMType) = s
-shaped(s::LLVM.LLVMType, like::LLVM.VectorType) = LLVM.VectorType(s, length(like))
+shaped(s::LLVM.LLVMType, like::LLVM.VectorType) = LLVM.VectorType(s, like.length)
 
 splatted(t::LLVM.IntegerType, x::Integer) = LLVM.ConstantInt(t, x)
-splatted(t::LLVM.VectorType, x::Integer) = LLVM.const_splat(t, splatted(eltype(t), x))
+splatted(t::LLVM.VectorType, x::Integer) = LLVM.const_splat(t, splatted(t.element_type, x))
 
 """
     narrow_bits!(builder, x) -> LLVM.Value

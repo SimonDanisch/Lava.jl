@@ -16,10 +16,21 @@ struct ArrayElement
     index::LLVM.Value
 end
 
+"""What a global or an alloca holds."""
+heldtype(v::LLVM.GlobalVariable) = LLVM.global_value_type(v)
+heldtype(v::LLVM.AllocaInst) = LLVM.allocated_type(v)
+
+"""What the pointer to a whole value of type `t` points at first: an array's element, else the value."""
+firstelementtype(t::LLVM.ArrayType) = t.element_type
+firstelementtype(t::LLVM.LLVMType) = t
+
 """
 A pointer as an `ArrayElement`, `missing` for an undefined pointer (any array fits
-it), or `nothing` for a pointer that is no array element.
+it), or `nothing` for a pointer that is no array element. An array itself is its
+element 0: LLVM folds `getelementptr T, array, 0` to `array`.
 """
+arrayelement(v::Union{LLVM.GlobalVariable, LLVM.AllocaInst}) =
+    ArrayElement(firstelementtype(heldtype(v)), v, LLVM.ConstantInt(LLVM.Int64Type(), 0))
 function arrayelement(v::LLVM.Value)
     (v isa LLVM.UndefValue || v isa LLVM.PoisonValue) && return missing
     isgep = v isa LLVM.GetElementPtrInst ||
@@ -31,7 +42,7 @@ function arrayelement(v::LLVM.Value)
     src = LLVM.LLVMType(LLVM.API.LLVMGetGEPSourceElementType(v))
     length(ops) == 2 && return ArrayElement(src, base, ops[2])
     if length(ops) == 3 && src isa LLVM.ArrayType && ops[2] isa LLVM.ConstantInt && convert(Int, ops[2]) == 0
-        return ArrayElement(eltype(src), base, ops[3])
+        return ArrayElement(src.element_type, base, ops[3])
     end
     return nothing
 end

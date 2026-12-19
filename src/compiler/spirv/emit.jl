@@ -4910,6 +4910,23 @@ function emit_byte_offset_gep!(state::SPIRVEmitterState, inst::LLVM.GetElementPt
     # E.g., `getelementptr i8, ptr %struct_ptr, i64 4` where ptr→[3 x float]
     # means "access element at byte 4" = float[1], NOT advance by 4 * sizeof([3 x float]).
     if base_pointee isa LLVM.ArrayType
+        # The base is one element of an array of `base_pointee`s (`gep [2 x float],
+        # tile, i`). A dynamic step by whole elements, with or without a constant
+        # inside the element, moves to another element. As an index into this one it
+        # runs past its end, which a driver adds up to the same address and WGSL
+        # clamps to the last scalar.
+        origin = get(state.array_element_origin, base_ptr, nothing)
+        if origin !== nothing && sc in (SC.Function, SC.Workgroup) &&
+           origin[4].element_type == base_pointee && !(ops[2] isa LLVM.ConstantInt)
+            whole = compute_type_size(base_pointee, state.data_layout)
+            if whole > 0
+                divisible(ops[2], whole) &&
+                    return emit_element_byte_step!(state, inst, base_id, origin, ops[2], sc)
+                sc == SC.Workgroup &&
+                    emit_workgroup_member_gep!(state, inst, base_id, ops[2], base_pointee, whole; origin) && return
+            end
+        end
+
         # Array: divide by element size to get array index, use OpAccessChain
         elem_ty = base_pointee.element_type
         elem_size = compute_type_size(elem_ty, state.data_layout)
@@ -6845,10 +6862,10 @@ function emit_conversion!(state::SPIRVEmitterState, inst::LLVM.Instruction, opco
         src_llvm_ty = ops[1].value_type
         signed_ty = if src_llvm_ty isa LLVM.IntegerType
             emit_type_int!(state.mod, spirv_int_width(src_llvm_ty.width), UInt32(1))
-        elseif src_llvm_ty isa LLVM.VectorType && eltype(src_llvm_ty) isa LLVM.IntegerType
+        elseif src_llvm_ty isa LLVM.VectorType && src_llvm_ty.element_type isa LLVM.IntegerType
             emit_type_vector!(state.mod,
-                              emit_type_int!(state.mod, spirv_int_width(eltype(src_llvm_ty).width), UInt32(1)),
-                              UInt32(length(src_llvm_ty)))
+                              emit_type_int!(state.mod, spirv_int_width(src_llvm_ty.element_type.width), UInt32(1)),
+                              UInt32(src_llvm_ty.length))
         else
             nothing
         end

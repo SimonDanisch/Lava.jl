@@ -151,15 +151,17 @@ mutable struct GfxShaders
 end
 
 """
-    cached_gfx_shader(f, tt, stage; config=nothing) -> LavaGfxShader
+    cached_gfx_shader(f, tt, stage; config=nothing, features=TargetFeatures()) -> LavaGfxShader
 
 Stage `stage` of `f` with arguments of types `tt`, compiled for the code `f` has
-now. Keyed on the function and its argument types for the life of a device, as
-it was before this, the first SPIR-V of a session was drawn for the rest of it,
-whatever the source said by then.
+now and the target `features`. Keyed on the function and its argument types for
+the life of a device, as it was before this, the first SPIR-V of a session was
+drawn for the rest of it, whatever the source said by then. Two lookups return
+the same object while no method the stage uses was redefined.
 """
-function cached_gfx_shader(@nospecialize(f), @nospecialize(tt), stage::Symbol; config = nothing)
-    job = lava_gfx_job(f, tt)
+function cached_gfx_shader(@nospecialize(f), @nospecialize(tt), stage::Symbol; config = nothing,
+                           features::TargetFeatures = TargetFeatures())
+    job = lava_gfx_job(f, tt; features)
     key = (stage, config)
     shaders = GPUCompiler.cached_results(GfxShaders, job)
     if shaders !== nothing
@@ -342,8 +344,9 @@ end
 function persisted_gfx_shader(job::GPUCompiler.CompilerJob; stage::Symbol, config)
     GPUCompiler.JuliaContext() do ctx
         mod, meta = lava_llvm(job)
-        return persisted("Lava/gfx", mod, stage, config) do
-            gfx_shader(mod, meta, job; stage, config, validate = true)
+        features = job.config.params.features
+        return persisted("Lava/gfx", mod, stage, config, features) do
+            gfx_shader(mod, meta, job; stage, config, validate = true, features)
         end
     end
 end
