@@ -15,7 +15,7 @@ runtime can install either module for the same dispatch.
 | `narrow_index_probe.comp` | the same, computing the index arithmetic in `Int64` and `Int32` side by side |
 | `coopmat2_gemm_regs.comp`, `coopmat2_gemm_regs_unrolled.comp` | the register use of a `VK_NV_cooperative_matrix2` GEMM, against Lava's module of the same algorithm |
 | `workgroup_scope_coopmat.comp` | workgroup-scope cooperative matrix types and operations |
-| `tensor_addressing_opcodes.comp` | the opcodes and operands of `SPV_NV_tensor_addressing` |
+| `tensor_addressing_opcodes.comp` | the opcodes and operands of `SPV_NV_tensor_addressing`; its module, `tensor_addressing_opcodes.spv` (glslang 16.7.0, `-V`), is checked in for `test_tensor_opcodes.jl` |
 
 Build one with:
 

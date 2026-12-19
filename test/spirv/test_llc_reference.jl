@@ -1,32 +1,27 @@
-# Tier 1: llc reference oracle comparison
+# Tier 1: comparison against LLVM's SPIR-V back-end
 #
-# Compares our emitter output against llc (SPIRV_LLVM_Backend_jll) for compute kernels.
-# llc produces OpenCL-flavor SPIR-V (Kernel capability, Physical64 OpenCL), while we
-# produce Vulkan-flavor (Shader capability, PhysicalStorageBuffer64 Vulkan). Structural
-# comparison: same types, same arithmetic ops, same entry point patterns.
-#
-# llc uses `spirv64-unknown-unknown` triple — the Vulkan triple crashes on BDA kernels.
+# Compares our emitter output against LLVM's SPIR-V back-end (SPIRV_LLVM_Backend_jll, the
+# `llc` of this file's name) for compute kernels. It produces OpenCL-flavor SPIR-V (Kernel
+# capability, Physical64 OpenCL), while we produce Vulkan-flavor (Shader capability,
+# PhysicalStorageBuffer64 Vulkan). Structural comparison: same types, same arithmetic ops,
+# same entry point patterns.
 
 using Test
 if !@isdefined(SPIRVTestUtils)
     include(joinpath(@__DIR__, "..", "spirv_test_utils.jl"))
 end
-import .SPIRVTestUtils: check, check_not, check_dag, check_sequence, check_count, check_regex, normalize_spirv, compare_golden, compile_and_disasm, spirv_opt_roundtrip, check_vendor_safety, compile_with_llc
+import .SPIRVTestUtils: check, check_not, check_dag, check_sequence, check_count, check_regex, normalize_spirv, compare_golden, compile_and_disasm, spirv_opt_roundtrip, check_vendor_safety, compile_with_spirv_backend
 
-@testset "llc Reference Comparison" begin
-    if !SPIRVTestUtils.HAS_LLC
-        @info "Skipping llc reference tests — SPIRV_LLVM_Backend_jll not available"
-        @test_broken false  # mark as skipped
-    else
+@testset "LLVM SPIR-V back-end reference comparison" begin
 
-    # Helper: compile with our emitter, then compare structurally against llc
+    # Helper: compile with our emitter, then compare structurally against LLVM's back-end
     function compare_against_llc(f, tt; workgroup_size=(64, 1, 1))
         # Our emitter
         r = Lava.lava_compile(f, tt; workgroup_size)
         our_disasm = r.spirv_disasm
 
-        # llc reference — use pre-pass IR (raw GPUCompiler output, before BDA wrapping)
-        llc_ok, llc_disasm = compile_with_llc(r.pre_pass_ir)
+        # Reference: the pre-pass IR (raw GPUCompiler output, before BDA wrapping)
+        llc_ok, llc_disasm = compile_with_spirv_backend(r.pre_pass_ir)
 
         return (our_disasm=our_disasm, llc_ok=llc_ok, llc_disasm=llc_disasm)
     end
@@ -176,8 +171,6 @@ import .SPIRVTestUtils: check, check_not, check_dag, check_sequence, check_count
         check(cmp.our_disasm, "OpEntryPoint")
         check(cmp.llc_disasm, "OpEntryPoint")
     end
-
-    end # if HAS_LLC
 end
 
 

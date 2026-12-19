@@ -18,20 +18,14 @@ using Lava
 # the project env, which is the one it is developed in.
 const SPIRV_Tools_jll = Lava.SPIRV_Tools_jll
 
-# The llc oracle is genuinely optional and stays a test-target dep; every use is
-# behind `HAS_LLC`. Two questions, asked rather than caught: is the package in
-# this environment, and does the version installed ship an `llc` at all. 23.x
-# ships only `libspirv`, and a `try using` answered yes to it, so six tests
-# threw `llc not defined` instead of reporting the oracle missing.
-if Base.find_package("SPIRV_LLVM_Backend_jll") !== nothing
-    using SPIRV_LLVM_Backend_jll
-end
-const HAS_LLC = isdefined(@__MODULE__, :SPIRV_LLVM_Backend_jll) &&
-                isdefined(SPIRV_LLVM_Backend_jll, :llc)
+# The reference back-end and its compile entry point, as GPUCompiler's SPIR-V target calls it.
+# A test-target dep: another environment running the suite needs it too.
+using SPIRV_LLVM_Backend_jll
+import GPUCompiler, LLVM
 
 export check, check_not, check_dag, check_sequence, check_count, check_regex,
        normalize_spirv, compare_golden, compile_and_disasm,
-       spirv_opt_roundtrip, check_vendor_safety, compile_with_llc
+       spirv_opt_roundtrip, check_vendor_safety, compile_with_spirv_backend
 
 # ── Pattern Matching (inspired by clspv FileCheck) ──
 
@@ -277,50 +271,28 @@ end
 # ── llc Reference Compilation ──
 
 """
-    compile_with_llc(llvm_ir::String) -> (compiled::Bool, disasm::String)
+    compile_with_spirv_backend(llvm_ir::String) -> (compiled::Bool, disasm::String)
 
-Compile LLVM IR to SPIR-V using llc (SPIRV_LLVM_Backend_jll) as a reference oracle.
-Returns (true, disasm) on success, (false, error_msg) on failure.
+Compile LLVM IR to SPIR-V with LLVM's SPIR-V back-end (SPIRV_LLVM_Backend_jll's `libspirv`,
+in process, unoptimized) as a reference oracle, and disassemble it. Throws when the back-end
+refuses the module.
 
-Uses `spirv64-unknown-unknown` triple (OpenCL flavor). The Vulkan triple
-(`spirv-unknown-vulkan1.3`) crashes llc on BDA kernels due to missing
-hlsl.shader attributes. The OpenCL output is structurally comparable:
-same types, same arithmetic ops, same entry point pattern.
+The back-end targets `spirv64` (OpenCL flavor), the triple `llc` was run with: the Vulkan
+triple crashed it on BDA kernels for missing `hlsl.shader` attributes. The OpenCL output is
+structurally comparable: same types, same arithmetic ops, same entry point pattern.
 """
-function compile_with_llc(llvm_ir::String)
-    HAS_LLC || return (false, "SPIRV_LLVM_Backend_jll not available")
-    llc_cmd = SPIRV_LLVM_Backend_jll.llc()
-    spirv_dis_cmd = SPIRV_Tools_jll.spirv_dis()
-
-    ll_path = tempname() * ".ll"
-    spv_path = tempname() * ".spv"
-    try
-        write(ll_path, llvm_ir)
-
-        # Compile with llc — spirv64 triple, binary output
-        err_file = tempname()
-        p = run(pipeline(`$llc_cmd -mtriple=spirv64-unknown-unknown -O0
-                          -filetype=obj -o $spv_path $ll_path`;
-                         stderr=err_file); wait=false)
-        wait(p)
-        err_msg = isfile(err_file) ? read(err_file, String) : ""
-        rm(err_file; force=true)
-        if p.exitcode != 0
-            return (false, "llc failed: $err_msg")
-        end
-
-        # Disassemble (don't validate with vulkan target — it's OpenCL flavor)
-        disasm = try
-            read(`$spirv_dis_cmd --no-color $spv_path`, String)
-        catch e
-            return (false, "disassembly failed: $e")
-        end
-
-        return (true, disasm)
-    finally
-        rm(ll_path; force=true)
-        rm(spv_path; force=true)
+function compile_with_spirv_backend(llvm_ir::String)
+    input = LLVM.Context() do ctx
+        convert(Vector{UInt8}, parse(LLVM.Module, llvm_ir))
     end
+    backend = GPUCompiler.ExternalBackend(SPIRV_LLVM_Backend_jll.libspirv, "SPIRV")
+    extensions = ""
+    spirv = GC.@preserve extensions begin
+        options = Ref(GPUCompiler.SPIRVCompileOptions(1, 0, 0, Base.unsafe_convert(Cstring, extensions), 0))
+        GPUCompiler.external_compile(backend, input, options, "LLVM's SPIR-V back-end refused the module")
+    end
+    # Not validated against Vulkan: it is OpenCL flavor.
+    return (true, GPUCompiler.spirv_disassemble(spirv))
 end
 
 end # module SPIRVTestUtils

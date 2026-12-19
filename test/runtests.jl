@@ -44,7 +44,7 @@ include(joinpath(@__DIR__, "test_mul_high_override.jl"))
 include(joinpath(@__DIR__, "spirv_test_utils.jl"))
 import .SPIRVTestUtils: check, check_not, check_dag, check_sequence, check_count,
     check_regex, normalize_spirv, compare_golden, compile_and_disasm,
-    spirv_opt_roundtrip, check_vendor_safety, compile_with_llc
+    spirv_opt_roundtrip, check_vendor_safety, compile_with_spirv_backend
 
 @testset "Lava.jl" begin
 

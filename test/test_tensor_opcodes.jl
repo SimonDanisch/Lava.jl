@@ -6,10 +6,10 @@ import Shaders
 # rejects, or worse accepts and misreads, a long way from the typo. So the tensor
 # addressing numbers are re-derived here from a shader glslang compiles, which is
 # where they came from in the first place — the same instrument the `test/glsl`
-# README calls "Rule 0's strongest".
-#
-# Skips when glslang is absent rather than failing: this guards a transcription,
-# and a machine without the compiler simply cannot check it.
+# README calls "Rule 0's strongest". The module is checked in (glslang 16.7.0; the
+# glslang_jll release, 15.0.0, predates GL_NV_cooperative_matrix2), so the check runs
+# everywhere; `test/glsl/README.md` says how to rebuild it.
+
 """Opcodes and capabilities actually present in `spv`, by parsing the binary.
 
 Every opcode goes into a `Set` — deliberately not a `result id => opcode` map.
@@ -36,50 +36,37 @@ function spirvfacts(spv::Vector{UInt32})
 end
 
 @testset "tensor addressing opcodes match what glslang emits" begin
-    glsl = Sys.which("glslang")
-    glsl === nothing && (glsl = Sys.which("glslangValidator"))
-    src = joinpath(@__DIR__, "glsl", "tensor_addressing_opcodes.comp")
-    if glsl === nothing
-        @info "glslang not found — skipping the opcode differential" src
-    else
-        out = tempname() * ".spv"
-        p = run(pipeline(`$glsl -V --target-env vulkan1.3 -S comp $src -o $out`;
-                         stdout = devnull, stderr = devnull); wait = false)
-        wait(p)
-        @test success(p)
-        spv = reinterpret(UInt32, read(out))
-        caps, opcodes, consts, layoutmodes = spirvfacts(Vector{UInt32}(spv))
+    spv = reinterpret(UInt32, read(joinpath(@__DIR__, "glsl", "tensor_addressing_opcodes.spv")))
+    caps, opcodes, consts, layoutmodes = spirvfacts(Vector{UInt32}(spv))
 
-        # Both capabilities, from their two different extensions. Requiring only
-        # the coopmat2 one produces a module the driver rejects.
-        @test Lava.Cap.TensorAddressingNV in caps
-        @test Lava.Cap.CooperativeMatrixTensorAddressingNV in caps
+    # Both capabilities, from their two different extensions. Requiring only
+    # the coopmat2 one produces a module the driver rejects.
+    @test Lava.Cap.TensorAddressingNV in caps
+    @test Lava.Cap.CooperativeMatrixTensorAddressingNV in caps
 
-        for (name, val) in (("OpTypeTensorLayoutNV", Lava.Op.OpTypeTensorLayoutNV),
-                            ("OpTypeTensorViewNV", Lava.Op.OpTypeTensorViewNV),
-                            ("OpCreateTensorLayoutNV", Lava.Op.OpCreateTensorLayoutNV),
-                            ("OpTensorLayoutSetDimensionNV", Lava.Op.OpTensorLayoutSetDimensionNV),
-                            ("OpTensorLayoutSetStrideNV", Lava.Op.OpTensorLayoutSetStrideNV),
-                            ("OpTensorLayoutSetClampValueNV", Lava.Op.OpTensorLayoutSetClampValueNV),
-                            ("OpTensorLayoutSliceNV", Lava.Op.OpTensorLayoutSliceNV),
-                            ("OpCreateTensorViewNV", Lava.Op.OpCreateTensorViewNV),
-                            ("OpCooperativeMatrixLoadTensorNV", Lava.Op.OpCooperativeMatrixLoadTensorNV))
-            @test (name, val in opcodes) == (name, true)
-        end
-
-        # Bool constants are their own opcodes. The shader declares a view with
-        # HasDimensions both true and false, so both must appear.
-        @test Lava.Op.OpConstantTrue in opcodes
-        @test Lava.Op.OpConstantFalse in opcodes
-
-        # The clamp modes, by VALUE and not just by opcode — this is the part
-        # that decides whether an unpadded extent is legal, so a wrong enum here
-        # would silently read out of bounds rather than fail to compile. The
-        # shader declares Undefined, Constant and ClampToEdge layouts.
-        modes = Set(get(consts, m, typemax(UInt32)) for m in layoutmodes)
-        @test Shaders.TENSOR_CLAMP_UNDEFINED in modes
-        @test Shaders.TENSOR_CLAMP_CONSTANT in modes
-        @test Shaders.TENSOR_CLAMP_TO_EDGE in modes
-        rm(out; force = true)
+    for (name, val) in (("OpTypeTensorLayoutNV", Lava.Op.OpTypeTensorLayoutNV),
+                        ("OpTypeTensorViewNV", Lava.Op.OpTypeTensorViewNV),
+                        ("OpCreateTensorLayoutNV", Lava.Op.OpCreateTensorLayoutNV),
+                        ("OpTensorLayoutSetDimensionNV", Lava.Op.OpTensorLayoutSetDimensionNV),
+                        ("OpTensorLayoutSetStrideNV", Lava.Op.OpTensorLayoutSetStrideNV),
+                        ("OpTensorLayoutSetClampValueNV", Lava.Op.OpTensorLayoutSetClampValueNV),
+                        ("OpTensorLayoutSliceNV", Lava.Op.OpTensorLayoutSliceNV),
+                        ("OpCreateTensorViewNV", Lava.Op.OpCreateTensorViewNV),
+                        ("OpCooperativeMatrixLoadTensorNV", Lava.Op.OpCooperativeMatrixLoadTensorNV))
+        @test (name, val in opcodes) == (name, true)
     end
+
+    # Bool constants are their own opcodes. The shader declares a view with
+    # HasDimensions both true and false, so both must appear.
+    @test Lava.Op.OpConstantTrue in opcodes
+    @test Lava.Op.OpConstantFalse in opcodes
+
+    # The clamp modes, by VALUE and not just by opcode — this is the part
+    # that decides whether an unpadded extent is legal, so a wrong enum here
+    # would silently read out of bounds rather than fail to compile. The
+    # shader declares Undefined, Constant and ClampToEdge layouts.
+    modes = Set(get(consts, m, typemax(UInt32)) for m in layoutmodes)
+    @test Shaders.TENSOR_CLAMP_UNDEFINED in modes
+    @test Shaders.TENSOR_CLAMP_CONSTANT in modes
+    @test Shaders.TENSOR_CLAMP_TO_EDGE in modes
 end
