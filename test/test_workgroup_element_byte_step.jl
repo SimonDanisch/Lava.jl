@@ -21,7 +21,7 @@ using LLVM, Lava, Test
               %col = zext i32 %col32 to i64
               %element = getelementptr [2 x float], ptr addrspace(3) @tile, i64 %row
               %columnbytes = shl nuw nsw i64 %col, 5
-              %first = getelementptr inbounds nuw i8, ptr addrspace(3) %element, i64 %columnbytes
+              %first = getelementptr inbounds i8, ptr addrspace(3) %element, i64 %columnbytes
               store float 1.0, ptr addrspace(3) %first, align 4
               %secondbytes = or disjoint i64 %columnbytes, 4
               %second = getelementptr i8, ptr addrspace(3) %element, i64 %secondbytes
