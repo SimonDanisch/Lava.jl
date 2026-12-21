@@ -27,8 +27,8 @@ import KernelInterface
 import Shaders
 
 # "No Vulkan driver" means no GPU, not no loader. `src/Lava.jl` builds the
-# compiler only under `@static if Vulkan.HAS_LOADER`, and macOS has no loader, so
-# there the module is empty. This suite said so as `UndefVarError:
+# compiler only under `@static if Vulkan.HAS_LOADER`, so where no loader is found
+# the module is empty (macOS has one, from Vulkan_Loader_jll). This suite said so as `UndefVarError:
 # lava_method_table` from its first include; it says it plainly instead.
 # `@static`, so the imports below stay at top level on the machines that run them.
 @static if !Lava.Vulkan.HAS_LOADER
